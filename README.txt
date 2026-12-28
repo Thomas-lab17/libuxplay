@@ -109,26 +109,35 @@
 
 ## Highlights:
 
--   GPLv3, open source.
+-   GPLv3 (or at your option, any later version), open source. (Code in
+    subdirectory `/lib`, and some of its subdirectories, is LGPL v2.1 or
+    later: see source code)
+
 -   Originally supported only AirPlay Mirror protocol, now has added
     support for AirPlay Audio-only (Apple Lossless ALAC) streaming from
     current iOS/iPadOS clients. **Now with support for Airplay HLS
     video-streaming (currently only YouTube video).**
+
 -   macOS computers (2011 or later, both Intel and "Apple Silicon" M1/M2
     systems) can act either as AirPlay clients, or as the server running
     UxPlay. Using AirPlay, UxPlay can emulate a second display for macOS
     clients.
+
 -   Support for older iOS clients (such as 32-bit iPad 2nd gen., iPod
     Touch 5th gen. and iPhone 4S, when upgraded to iOS 9.3.5, or later
     64-bit devices), plus a Windows AirPlay-client emulator, AirMyPC.
+
 -   Uses GStreamer plugins for audio and video rendering (with options
     to select different hardware-appropriate output "videosinks" and
     "audiosinks", and a fully-user-configurable video streaming
     pipeline).
+
 -   Support for server behind a firewall.
+
 -   Raspberry Pi support **both with and without hardware video
     decoding** by the Broadcom GPU. *Tested on Raspberry Pi Zero 2 W, 3
     Model B+, 4 Model B, and 5.*
+
 -   Support for running on Microsoft Windows (builds with the MinGW-64
     compiler in the unix-like MSYS2 environment).
 
@@ -531,7 +540,7 @@ First-time RPM builders should first install the rpm-build and
 rpmdevtools packages, then create the rpmbuild tree with
 "`rpmdev-setuptree`". Then download and copy uxplay.spec into
 `~/rpmbuild/SPECS`. In that directory, run
-"`pmdev-spectool -g -R  uxplay.spec`" to download the corresponding
+"`rpmdev-spectool -g -R  uxplay.spec`" to download the corresponding
 source file `uxplay-*.tar.gz` into `~/rpmbuild/SOURCES`
 ("rpmdev-spectool" may also be just called "spectool"); then run
 "`rpmbuild -ba uxplay.spec`" (you will need to install any required
@@ -1246,6 +1255,23 @@ example, the "copyright" symbol has hex code 00a9.) *This method must be
 activated in the Windows Registry: using regedit, find the Registry
 section 'HKEY_Current_User/Control Panel/Input Method", and add a new
 Key "EnableHexNumpad" with value "1", then reboot the computer.*
+
+**New (in v1.74)**: A reworked NTP subsystem that can use kernel (as
+opposed to user-space) packet arrival timestamps, for higher NTP
+accuracy. Supported on most modern Windows systems. A console message
+when UxPlay connects with a client, and starts NTP, may tell you that
+Windows on your server suppports kernel timestamps, but they are not yet
+enabled. To enable: use Windows PowerShell as an Administrator, and
+issue the command
+
+    Set-NetAdapterAdvancedProperty -Name "<name>" -DisplayName "Software Timestamp" -DisplayValue "RxAll"
+
+Here "`<name>`" is the adapter name on Windows: *e.g.* "Ethernet",
+"Wi-Fi", "Ethernet 2", *etc*. If your Windows system does **not**
+support kernel timestamps, you will see a message confirming this when
+the "`uxplay -d`" debug option is used. With this option you will also
+see the arrival times of NTP packets, flagged as either `(kernel)` or
+`(clock)` showing whether or not kernel timestamps are being used.
 
 # Usage
 
@@ -2301,9 +2327,10 @@ what version UxPlay claims to be.
 
 # Changelog
 
-1.74 2026-06-21 Optional minimal internal mDNSResponder to replace
+1.74 2026-09-14 Optional minimal internal mDNSResponder to replace
 Bonjour/Avahi. Reworked language selection for HLS video. Added AWDL
-direct connection option (only for macOS hosts).
+direct connection option (only for macOS hosts). Added use of kernel
+timestamps for NTP, and a rebuilt NTP subsystem.
 
 1.73.6 2026-03-22 Fix "not a socket" message uxplay bug. Futher
 uxplay-beacon.py improvements (Only use GLib in BlueZ module)

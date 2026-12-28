@@ -31,7 +31,7 @@
 #include "compat.h"
 #include "raop_rtp_mirror.h"
 #include "raop_ntp.h"
-
+#include "sdp.h"
 
 /* libplist-2.3.0  API change */
 #ifndef PLIST_230
@@ -94,7 +94,7 @@ struct raop_s {
     char *random_pw;
     unsigned char auth_fail_count;
 
-  /* used for setting HLS video language choices */
+    /* used for setting HLS video language choices */
     const char *lang;
     const char *lang_system;
     const char *lang_subtitles;
@@ -120,9 +120,23 @@ struct raop_conn_s {
 
     char *client_session_id;
     bool authenticated;
+    bool pin_key_ok;
+    bool pair_verified;
+    bool registration_pending;
     bool have_active_remote;
+    sdp_t *sdp;
 };
 typedef struct raop_conn_s raop_conn_t;
+
+static void destroy_raop_streams(raop_conn_t *conn) {
+    /* Both RTP workers use the timing session until they have joined. */
+    raop_rtp_destroy(conn->raop_rtp);
+    raop_rtp_mirror_destroy(conn->raop_rtp_mirror);
+    raop_ntp_destroy(conn->raop_ntp);
+    conn->raop_rtp = NULL;
+    conn->raop_rtp_mirror = NULL;
+    conn->raop_ntp = NULL;
+}
 
 #include "raop_handlers.h"
 #include "http_handlers.h"
@@ -142,6 +156,7 @@ conn_init(void *opaque, unsigned char *local, int locallen, unsigned char *remot
     conn->raop_rtp = NULL;
     conn->raop_rtp_mirror = NULL;
     conn->raop_ntp = NULL;
+    conn->sdp = NULL;
     conn->fairplay = fairplay_init(raop->logger);
 
     if (!conn->fairplay) {
@@ -178,7 +193,9 @@ conn_init(void *opaque, unsigned char *local, int locallen, unsigned char *remot
     conn->client_session_id = NULL;
 
     conn->authenticated = false;
-
+    conn->pin_key_ok = false;
+    conn->pair_verified = false;
+    conn->registration_pending = false;
     conn->have_active_remote = false;
     
     if (raop->callbacks.conn_init) {
@@ -217,7 +234,7 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
     const char *method = http_request_get_method(request);
     const char *url = http_request_get_url(request);
     const char *protocol = http_request_get_protocol(request);
-
+    char *cseq = NULL;
     if (!method  || !url || !protocol) {
         return;
     }
@@ -235,11 +252,10 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
                    num_fields, (int) max_field_len, (int) max_value_len);
         *response = http_response_create();
         http_response_init(*response, protocol, 431, "Request Header Fields Too Large");
-        return;
+        goto finish;
     }
 
     /* handle CSeq header carefully, as it will be included in response: value should be non-negative int */
-    char *cseq = NULL;
     char cseq_buf[11] = {0};
     const char *cseq_req = http_request_get_header(request, "CSeq");
     if (cseq_req) {
@@ -266,6 +282,15 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
     }
 
     const char *client_session_id = http_request_get_header(request, "X-Apple-Session-ID");
+    if (client_session_id) {
+        if (cseq || ble || (conn->client_session_id && strcmp(client_session_id, conn->client_session_id))) {
+            logger_log(raop->logger, LOGGER_ERR, "rejecting request with unexpected X-Apple-Session-ID header");
+            *response = http_response_create();
+            http_response_init(*response, protocol, 400, "Bad Request");
+            goto finish;
+        }
+    }
+
     const char *host = http_request_get_header(request, "Host");
     hls_request =  (host && !cseq && !client_session_id);
 
@@ -276,6 +301,8 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
                 utils_ipaddress_to_string(conn->remotelen, conn->remote, conn->zone_id, ipaddr, (int) (sizeof(ipaddr)));
                 if (httpd_nohold(raop->httpd)) {
                     logger_log(raop->logger, LOGGER_INFO, "*****\"nohold\" feature: switch to new connection request from %s", ipaddr);		  
+                    raop_conn_t *previous = httpd_get_connection_by_type(raop->httpd, CONNECTION_TYPE_RAOP, 1);
+                    destroy_raop_streams(previous);
                     httpd_remove_known_connections(raop->httpd);
                     if (raop->callbacks.video_reset) {
                         raop->callbacks.video_reset(raop->callbacks.cls, RESET_TYPE_NOHOLD);
@@ -315,7 +342,7 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
                 }
 
                 raop_ntp_t *raop_ntp = raop_conn->raop_ntp;
-                if (raop_rtp) {
+                if (raop_ntp) {
                     logger_log(raop->logger, LOGGER_DEBUG, "New AirPlay connection: stopping NTP time"
                                " service on RAOP connection %p", raop_conn);
                     raop_ntp_stop(raop_ntp);
@@ -397,10 +424,6 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
         free(header_str);
     }
     
-    if (client_session_id) {
-        assert(!strcmp(client_session_id, conn->client_session_id));
-    }
-
     logger_log(raop->logger, LOGGER_DEBUG, "Handling request %s with URL %s", method, url);
     raop_handler_t handler = NULL;
     if (!hls_request && !strcmp(protocol, "RTSP/1.0")) {
@@ -426,6 +449,8 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
             }
         } else if (!strcmp(method, "OPTIONS")) {
             handler = &raop_handler_options;
+        //} else if (!strcmp(method, "ANNOUNCE")) {
+        //      handler = &raop_handler_announce;
         } else if (!strcmp(method, "SETUP")) {
             raop->hls_pending = false;
             handler = &raop_handler_setup;
@@ -450,9 +475,9 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
                 handler = &http_handler_play;
             } else if (!strncmp (url, "/getProperty?", strlen("/getProperty?"))) {
                 handler = &http_handler_get_property;
-            } else if (!strncmp(url, "/scrub?", strlen("/scrub?"))) {
+            } else if (!strncmp(url, "/scrub?position=", strlen("/scrub?position="))) {
                 handler = &http_handler_scrub;
-            } else if (!strncmp(url, "/rate?", strlen("/rate?"))) {
+            } else if (!strncmp(url, "/rate?value=", strlen("/rate?value="))) {
                 handler = &http_handler_rate;
             } else if (!strcmp(url, "/stop")) {
                 handler = &http_handler_stop;
@@ -551,20 +576,9 @@ conn_destroy(void *ptr) {
     raop_t *raop = conn->raop;
     logger_log(raop->logger, LOGGER_DEBUG, "Destroying connection");
 
+    destroy_raop_streams(conn);
     if (raop->callbacks.conn_destroy) {
         raop->callbacks.conn_destroy(raop->callbacks.cls);
-    }
-
-    if (conn->raop_rtp) {
-        /* This is done in case TEARDOWN was not called */
-        raop_rtp_destroy(conn->raop_rtp);
-    }
-    if (conn->raop_rtp_mirror) {
-        /* This is done in case TEARDOWN was not called */
-        raop_rtp_mirror_destroy(conn->raop_rtp_mirror);
-    }
-    if (conn->raop_ntp) {
-        raop_ntp_destroy(conn->raop_ntp);
     }
 
     if (raop->callbacks.video_flush) {
@@ -577,6 +591,9 @@ conn_destroy(void *ptr) {
     fairplay_destroy(conn->fairplay);
     if (conn->client_session_id) {
         free(conn->client_session_id);
+    }
+    if (conn->sdp) {
+        sdp_destroy(conn->sdp);
     }
 
     free(conn);
@@ -700,10 +717,9 @@ raop_init2(raop_t *raop, int nohold, const char *device_id, const char *keyfile)
 void
 raop_destroy(raop_t *raop) {
     if (raop) {
-        raop_destroy_airplay_video(raop, -1);
-        raop_stop_httpd(raop);
-        pairing_destroy(raop->pairing);
         httpd_destroy(raop->httpd);
+        raop_destroy_airplay_video(raop, -1);
+        pairing_destroy(raop->pairing);
         logger_destroy(raop->logger);
         if (raop->nonce) {
             free(raop->nonce);
@@ -840,7 +856,9 @@ raop_start_httpd(raop_t *raop, unsigned short *port) {
 void
 raop_stop_httpd(raop_t *raop) {
     assert(raop);
-    httpd_stop(raop->httpd);
+    if (raop->httpd) {
+        httpd_stop(raop->httpd);
+    }
 }
 
 void raop_remove_known_connections(raop_t * raop) {
@@ -849,7 +867,7 @@ void raop_remove_known_connections(raop_t * raop) {
 
 void raop_remove_hls_connections(raop_t * raop) {
     httpd_remove_connections_by_type(raop->httpd, CONNECTION_TYPE_HLS);
-    httpd_remove_connections_by_type(raop->httpd, CONNECTION_TYPE_PTTH);
+    httpd_remove_connections_by_type(raop->httpd, CONNECTION_TYPE_EVENT);
     httpd_remove_connections_by_type(raop->httpd, CONNECTION_TYPE_AIRPLAY);
 }
 
@@ -884,4 +902,18 @@ uint64_t get_local_time() {
 
 void ntp_global_init(void) {
     raop_ntp_global_init();
+}
+
+const char *get_codec_string(hls_video_codec_t codec) {
+    const char *codec_string[] = {
+      "AVC",
+      "HEVC",
+      "VP9",
+      "AV1",
+      "UNKNOWN"
+    };
+    if (codec < AVC || codec >= UNKNOWN) {
+        return NULL;
+    }
+    return codec_string[codec];
 }

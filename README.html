@@ -106,28 +106,31 @@ of audio-mode metadata to file (for display by some external process,
 </ul>
 <h2 id="highlights">Highlights:</h2>
 <ul>
-<li>GPLv3, open source.</li>
-<li>Originally supported only AirPlay Mirror protocol, now has added
+<li><p>GPLv3 (or at your option, any later version), open source. (Code
+in subdirectory <code>/lib</code>, and some of its subdirectories, is
+LGPL v2.1 or later: see source code)</p></li>
+<li><p>Originally supported only AirPlay Mirror protocol, now has added
 support for AirPlay Audio-only (Apple Lossless ALAC) streaming from
 current iOS/iPadOS clients. <strong>Now with support for Airplay HLS
-video-streaming (currently only YouTube video).</strong></li>
-<li>macOS computers (2011 or later, both Intel and “Apple Silicon” M1/M2
-systems) can act either as AirPlay clients, or as the server running
-UxPlay. Using AirPlay, UxPlay can emulate a second display for macOS
-clients.</li>
-<li>Support for older iOS clients (such as 32-bit iPad 2nd gen., iPod
+video-streaming (currently only YouTube video).</strong></p></li>
+<li><p>macOS computers (2011 or later, both Intel and “Apple Silicon”
+M1/M2 systems) can act either as AirPlay clients, or as the server
+running UxPlay. Using AirPlay, UxPlay can emulate a second display for
+macOS clients.</p></li>
+<li><p>Support for older iOS clients (such as 32-bit iPad 2nd gen., iPod
 Touch 5th gen. and iPhone 4S, when upgraded to iOS 9.3.5, or later
-64-bit devices), plus a Windows AirPlay-client emulator, AirMyPC.</li>
-<li>Uses GStreamer plugins for audio and video rendering (with options
-to select different hardware-appropriate output “videosinks” and
+64-bit devices), plus a Windows AirPlay-client emulator,
+AirMyPC.</p></li>
+<li><p>Uses GStreamer plugins for audio and video rendering (with
+options to select different hardware-appropriate output “videosinks” and
 “audiosinks”, and a fully-user-configurable video streaming
-pipeline).</li>
-<li>Support for server behind a firewall.</li>
-<li>Raspberry Pi support <strong>both with and without hardware video
+pipeline).</p></li>
+<li><p>Support for server behind a firewall.</p></li>
+<li><p>Raspberry Pi support <strong>both with and without hardware video
 decoding</strong> by the Broadcom GPU. <em>Tested on Raspberry Pi Zero 2
-W, 3 Model B+, 4 Model B, and 5.</em></li>
-<li>Support for running on Microsoft Windows (builds with the MinGW-64
-compiler in the unix-like MSYS2 environment).</li>
+W, 3 Model B+, 4 Model B, and 5.</em></p></li>
+<li><p>Support for running on Microsoft Windows (builds with the
+MinGW-64 compiler in the unix-like MSYS2 environment).</p></li>
 </ul>
 <p>Note: AirPlay2 multi-room audio streaming is not supported: use <a
 href="https://github.com/mikebrady/shairport-sync">shairport-sync</a>
@@ -513,7 +516,7 @@ package</h4>
 rpmdevtools packages, then create the rpmbuild tree with
 “<code>rpmdev-setuptree</code>”. Then download and copy uxplay.spec into
 <code>~/rpmbuild/SPECS</code>. In that directory, run
-“<code>pmdev-spectool -g -R  uxplay.spec</code>” to download the
+“<code>rpmdev-spectool -g -R  uxplay.spec</code>” to download the
 corresponding source file <code>uxplay-*.tar.gz</code> into
 <code>~/rpmbuild/SOURCES</code> (“rpmdev-spectool” may also be just
 called “spectool”); then run “<code>rpmbuild -ba uxplay.spec</code>”
@@ -1216,6 +1219,22 @@ code for the character (using the keypad for numbers), then release the
 in the Windows Registry: using regedit, find the Registry section
 ’HKEY_Current_User/Control Panel/Input Method”, and add a new Key
 “EnableHexNumpad” with value “1”, then reboot the computer.</em></p>
+<p><strong>New (in v1.74)</strong>: A reworked NTP subsystem that can
+use kernel (as opposed to user-space) packet arrival timestamps, for
+higher NTP accuracy. Supported on most modern Windows systems. A console
+message when UxPlay connects with a client, and starts NTP, may tell you
+that Windows on your server suppports kernel timestamps, but they are
+not yet enabled. To enable: use Windows PowerShell as an Administrator,
+and issue the command</p>
+<pre><code>Set-NetAdapterAdvancedProperty -Name &quot;&lt;name&gt;&quot; -DisplayName &quot;Software Timestamp&quot; -DisplayValue &quot;RxAll&quot;</code></pre>
+<p>Here “<code>&lt;name&gt;</code>” is the adapter name on Windows:
+<em>e.g.</em> “Ethernet”, “Wi-Fi”, “Ethernet 2”, <em>etc</em>. If your
+Windows system does <strong>not</strong> support kernel timestamps, you
+will see a message confirming this when the “<code>uxplay -d</code>”
+debug option is used. With this option you will also see the arrival
+times of NTP packets, flagged as either <code>(kernel)</code> or
+<code>(clock)</code> showing whether or not kernel timestamps are being
+used.</p>
 <h1 id="usage">Usage</h1>
 <p>Options:</p>
 <ul>
@@ -2219,9 +2238,10 @@ an AppleTV6,2 with sourceVersion 380.20.1 (an AppleTV 4K 1st gen,
 introduced 2017, running tvOS 12.2.1), so it does not seem to matter
 what version UxPlay claims to be.</p>
 <h1 id="changelog">Changelog</h1>
-<p>1.74 2026-06-21 Optional minimal internal mDNSResponder to replace
+<p>1.74 2026-09-14 Optional minimal internal mDNSResponder to replace
 Bonjour/Avahi. Reworked language selection for HLS video. Added AWDL
-direct connection option (only for macOS hosts).</p>
+direct connection option (only for macOS hosts). Added use of kernel
+timestamps for NTP, and a rebuilt NTP subsystem.</p>
 <p>1.73.6 2026-03-22 Fix “not a socket” message uxplay bug. Futher
 uxplay-beacon.py improvements (Only use GLib in BlueZ module)</p>
 <p>1.73.4 2026-03-15 Modularize Bluetooth support for uxplay-beacon. Add

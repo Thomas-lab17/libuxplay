@@ -27,6 +27,9 @@
 
 typedef pthread_t thread_handle_t;
 
+/* joined: 1 when idle, 0 while joinable, -1 while another caller joins. */
+enum { THREAD_JOINING = -1 };
+
 #define THREAD_RETVAL void *
 #define THREAD_CREATE(handle, func, arg) \
 	if (pthread_create(&(handle), NULL, func, arg)) handle = 0

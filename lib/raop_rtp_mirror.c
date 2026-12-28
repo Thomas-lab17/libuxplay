@@ -46,7 +46,7 @@
 #define CAST
 #endif
 
-#define SECOND_IN_NSECS 1000000000UL
+#define SECOND_IN_NSECS 1000000000ULL
 #define SEC SECOND_IN_NSECS
 
 /* for MacOS, where SOL_TCP and TCP_KEEPIDLE are not defined */
@@ -61,6 +61,9 @@
 #if !defined(TCP_KEEPIDLE) && !defined(TCP_KEEPALIVE)
 #define TCP_KEEPIDLE SO_KEEPALIVE
 #endif
+
+/* Largest video payload accepted from a client (a 4K/8K intra frame is a few MiB). */
+#define MIRROR_MAX_PAYLOAD_SIZE (32 * 1024 * 1024)
 
 //struct h264codec_s {
 //    unsigned char compatibility;
@@ -150,6 +153,7 @@ raop_rtp_mirror_t *raop_rtp_mirror_init(logger_t *logger, raop_callbacks_t *call
         return NULL;
     }
     if (raop_rtp_mirror_parse_remote(raop_rtp_mirror, remote, remotelen) < 0) {
+        mirror_buffer_destroy(raop_rtp_mirror->buffer);
         free(raop_rtp_mirror);
         return NULL;
     }
@@ -167,6 +171,13 @@ raop_rtp_mirror_init_aes(raop_rtp_mirror_t *raop_rtp_mirror, uint64_t *streamCon
     mirror_buffer_init_aes(raop_rtp_mirror->buffer, streamConnectionID);
 }
 
+static void close_mirror_stream(raop_rtp_mirror_t *mirror, int fd) {
+    CLOSESOCKET(fd);
+    if (mirror->callbacks.mirror_video_running) {
+        mirror->callbacks.mirror_video_running(mirror->callbacks.cls, false);
+    }
+}
+
 #define RAOP_PACKET_LEN 32768
 /**
  * Mirror
@@ -179,9 +190,8 @@ raop_rtp_mirror_thread(void *arg)
 
     int stream_fd = -1;
     unsigned char packet[128] = {0};
-    unsigned char* sps_pps = NULL;
-    bool prepend_sps_pps = false;
-    int sps_pps_len = 0;
+    unsigned char sps_pps[1024] = {0};
+    size_t sps_pps_len = 0;
     unsigned char* payload = NULL;
     unsigned int readstart = 0;
     bool conn_reset = false;
@@ -251,7 +261,7 @@ raop_rtp_mirror_thread(void *arg)
                 break;
             }
 
-            // We're calling recv for a certain amount of data, so we need a timeout
+#ifndef _WIN32
             struct timeval tv;
             tv.tv_sec = 0;
             tv.tv_usec = 5000;
@@ -259,7 +269,23 @@ raop_rtp_mirror_thread(void *arg)
                 int sock_err = SOCKET_GET_ERROR();
                 logger_log(raop_rtp_mirror->logger, LOGGER_ERR,
                            "raop_rtp_mirror could not set stream socket timeout %d %s", sock_err, SOCKET_ERROR_STRING(sock_err));
-                break;
+                CLOSESOCKET(stream_fd);
+                stream_fd = -1;
+                continue;
+            }
+#else
+            u_long nonblocking = 1;
+            if (ioctlsocket(stream_fd, FIONBIO, &nonblocking) == SOCKET_ERROR) {
+                int sock_err = SOCKET_GET_ERROR();
+                logger_log(raop_rtp_mirror->logger, LOGGER_ERR,
+                           "raop_rtp_mirror could not set stream socket nonblocking %d %s", sock_err, SOCKET_ERROR_STRING(sock_err));
+                CLOSESOCKET(stream_fd);
+                stream_fd = -1;
+                continue;
+            }
+#endif
+            if (raop_rtp_mirror->callbacks.mirror_video_running) {
+                raop_rtp_mirror->callbacks.mirror_video_running(raop_rtp_mirror->callbacks.cls, true);
             }
 
             int option = 1;
@@ -305,7 +331,7 @@ raop_rtp_mirror_thread(void *arg)
             if (payload == NULL && ret == 0) {
                 logger_log(raop_rtp_mirror->logger, LOGGER_DEBUG,
                            "raop_rtp_mirror tcp socket was closed by client (recv returned 0); got %d bytes of 128 byte header",readstart);
-                FD_CLR(stream_fd, &rfds);
+                close_mirror_stream(raop_rtp_mirror, stream_fd);
                 stream_fd = -1;
                 continue;
             } else if (payload == NULL && ret == -1) {
@@ -313,7 +339,7 @@ raop_rtp_mirror_thread(void *arg)
                 if (sock_err == SOCKET_ERRORNAME(EAGAIN) || sock_err == SOCKET_ERRORNAME(EWOULDBLOCK)) continue; // Timeouts can happen even if the connection is fine
                 logger_log(raop_rtp_mirror->logger, LOGGER_ERR,
                            "raop_rtp_mirror error  in header recv: %d %s", sock_err, SOCKET_ERROR_STRING(sock_err));
-                if (sock_err == SOCKET_ERRORNAME(ECONNRESET)) conn_reset = true;; 
+                if (sock_err == SOCKET_ERRORNAME(ECONNRESET)) conn_reset = true;
                 break;
             }
 
@@ -327,8 +353,9 @@ raop_rtp_mirror_thread(void *arg)
                 n -= 3;
                 p += 3;
             }
-            ntp_timestamp_raw = byteutils_get_long(packet, 8);
-            ntp_timestamp_remote = raop_ntp_timestamp_to_nano_seconds(ntp_timestamp_raw, false);
+	    /* include SECONDS_1900_TO_1970 in the offset adjustment */
+            ntp_timestamp_raw = raop_ntp_adjust_remote_timestamp_offset(raop_rtp_mirror->ntp, byteutils_get_long(packet, 8), true);
+            ntp_timestamp_remote = raop_ntp_timestamp_to_nano_seconds(raop_rtp_mirror->ntp, ntp_timestamp_raw);
             if (first_packet) {
 	        uint64_t offset  = raop_ntp_get_local_time() - ntp_timestamp_remote;
                 raop_ntp_set_video_arrival_offset(raop_rtp_mirror->ntp, &offset);
@@ -362,7 +389,21 @@ raop_rtp_mirror_thread(void *arg)
             /* "streaming report" packets have no timestamp in packet[8:15] */
 
             if (payload == NULL) {
-                payload = malloc(payload_size);
+                /* payload_size comes straight from the client: a negative value or an
+                 * absurd one would be a huge (or NULL) allocation, so drop the connection. */
+                if (payload_size < 0 || payload_size > MIRROR_MAX_PAYLOAD_SIZE) {
+                    logger_log(raop_rtp_mirror->logger, LOGGER_ERR,
+                               "raop_rtp_mirror: invalid payload size %d, dropping connection", payload_size);
+                    conn_reset = true;
+                    break;
+                }
+                payload = malloc(payload_size ? payload_size : 1);
+                if (!payload) {
+                    logger_log(raop_rtp_mirror->logger, LOGGER_ERR,
+                               "raop_rtp_mirror: could not allocate %d bytes for the payload", payload_size);
+                    conn_reset = true;
+                    break;
+                }
                 readstart = 0;
             }
 
@@ -375,13 +416,17 @@ raop_rtp_mirror_thread(void *arg)
             }
 
             if (ret == 0) {
-                logger_log(raop_rtp_mirror->logger, LOGGER_ERR, "raop_rtp_mirror tcp socket was closed by client (recv returned 0)");
-                break;
+                logger_log(raop_rtp_mirror->logger, LOGGER_DEBUG, "raop_rtp_mirror tcp socket was closed by client (recv returned 0)");
+                close_mirror_stream(raop_rtp_mirror, stream_fd);
+                stream_fd = -1;
+                free(payload);
+                payload = NULL;
+                continue;
             } else if (ret == -1) {
                 int sock_err = SOCKET_GET_ERROR();
                 if (sock_err == SOCKET_ERRORNAME(EAGAIN) || sock_err == SOCKET_ERRORNAME(EWOULDBLOCK)) continue; // Timeouts can happen even if the connection is fine
                 logger_log(raop_rtp_mirror->logger, LOGGER_ERR, "raop_rtp_mirror error in recv: %d %s", sock_err, SOCKET_ERROR_STRING(sock_err));
-                if (errno == SOCKET_ERRORNAME(ECONNRESET)) conn_reset = true;
+                if (sock_err == SOCKET_ERRORNAME(ECONNRESET)) conn_reset = true;
                 break;
             }
 
@@ -418,34 +463,25 @@ raop_rtp_mirror_thread(void *arg)
                  * and now the first  encrypted packet after the  unencrypted SPS+PPS packet may also contain a SEI (type 6) NAL 
                  * prepended to its VCL NAL.
                  *
-                 * The flag prepend_sps_pps = true will signal that the  previous packet contained a SPS NAL + a PPS NAL, 
-                 * that has not yet been sent.   This will trigger prepending it to the current NAL, and the prepend_sps_pps 
-                 * flag will be set to false after it has been prepended.  */
+                 * A non-zero value of sps_pps_len will signal that the  previous packet contained a SPS NAL + a PPS NAL, 
+                 * that has not yet been sent.   This will trigger prepending it to the current NAL, and sps_pps_len 
+                 * will be set to 0 after the sps_pps-prepended packet is finalized.  */
 
-                if (prepend_sps_pps & (ntp_timestamp_raw != ntp_timestamp_nal)) {
+                if (sps_pps_len && (ntp_timestamp_raw != ntp_timestamp_nal)) {
                         logger_log(raop_rtp_mirror->logger, LOGGER_DEBUG,
                                    "raop_rtp_mirror: prepended sps_pps timestamp does not match timestamp of "
                                    "video payload\n%llu\n%llu , discarding", ntp_timestamp_raw, ntp_timestamp_nal);
-                        free (sps_pps);
-                        sps_pps = NULL;
-                        prepend_sps_pps = false;
+                        sps_pps_len = 0;
                 }
-		
-                if (prepend_sps_pps) {
-                    assert(sps_pps);
-                    payload_out = (unsigned char*) malloc(payload_size + sps_pps_len);
-                    if (!payload_out) {
-                        printf("Memory allocation failed (payload_out)\n");
-                        exit(1);
-                    }
-                    payload_decrypted = payload_out + sps_pps_len;
+                payload_out = (unsigned char*) malloc(payload_size + sps_pps_len);
+                if (!payload_out) {
+                    logger_log(raop_rtp_mirror->logger, LOGGER_ERR,"raop_rtp_mirror: Memory allocation failed (payload_out)");
+                    exit(1);
+                }
+                if (sps_pps_len) {
                     memcpy(payload_out, sps_pps, sps_pps_len);
-                    free (sps_pps);
-                    sps_pps = NULL;
-                } else {
-                    payload_out = (unsigned char*)  malloc(payload_size);
-                    payload_decrypted = payload_out;
                 }
+                payload_decrypted = payload_out + sps_pps_len;
                 // Decrypt data: AES-CTR encryption/decryption  does not change the size of the data
                 mirror_buffer_decrypt(raop_rtp_mirror->buffer, payload, payload_decrypted, payload_size);
 
@@ -466,14 +502,14 @@ raop_rtp_mirror_thread(void *arg)
                     memcpy(payload_decrypted + nalu_size, nal_start_code, 4);
                     nalu_size += 4;
                     nalus_count++;
-                    /* first bit of h264 nalu MUST be 0 ("forbidden_zero_bit") */
+                    /* first bit of h264/h265  nalu MUST be 0 ("forbidden_zero_bit") */
                     if (payload_decrypted[nalu_size] & 0x80) {
                         valid_data = false;
                         break;
                     }
                     int nalu_type = 0;
                     if (h265_video) {
-                        nalu_type = payload_decrypted[nalu_size] & 0x7e >> 1;;
+                        nalu_type = (payload_decrypted[nalu_size] >> 1) & 0x3f;   //bits 1-6 give h265 nalu-type
                         //logger_log(raop_rtp_mirror->logger, LOGGER_DEBUG," h265 video, NALU type %d, size %d", nalu_type, nc_len);
                     } else {
                         nalu_type = payload_decrypted[nalu_size] & 0x1f;
@@ -543,13 +579,13 @@ raop_rtp_mirror_thread(void *arg)
                 video_data.nal_count = nalus_count;   /*nal_count will be the number of nal units in the packet */
                 video_data.data_len = payload_size;
                 video_data.data = payload_out;
-                if (prepend_sps_pps) {
+                if (sps_pps_len) {
                     video_data.data_len += sps_pps_len;
                     video_data.nal_count += 2;
                     if (h265_video) {
                         video_data.nal_count++;
                     }
-                    prepend_sps_pps =  false;
+                    sps_pps_len = 0;
                 }
 
                 raop_rtp_mirror->callbacks.video_process(raop_rtp_mirror->callbacks.cls, raop_rtp_mirror->ntp, &video_data);
@@ -563,10 +599,10 @@ raop_rtp_mirror_thread(void *arg)
                    bytes 24-39 all  0x0
                    bytes 40-43 float width_source   (value is x.0000, x = unsigned short)
                    bytes 44-47 float height_source  (value is x.0000, x = unsigned short)
-                   bytes 48-51 ??? float "other_w"  (value seems to be x.0000, x = unsigned short)
-                   bytes 48-51 ??? float "other_h"  (value seems to be x.0000, x = unsigned short)
-                   bytes 56-59 width 
-                   bytes 60-63 height 
+                   bytes 48-51 float x_offset       (value is x.0000, x = unsigned short)
+                   bytes 48-51 float y_ofset        (value is x.0000, x = unsigned short)
+                   bytes 56-59 float width 
+                   bytes 60-63 float height 
                    bytes 64-127 all 0x0 
                 */
 	      
@@ -587,7 +623,7 @@ raop_rtp_mirror_thread(void *arg)
                     video_stream_suspended = false;
                 }
 
-                assert (raop_rtp_mirror->callbacks.video_set_codec);
+                assert (raop_rtp_mirror->callbacks.video_set_codec_and_size);
                 ntp_timestamp_nal = ntp_timestamp_raw;
 
                 /* these "floats" are in fact integers that fit into unsigned shorts */
@@ -595,8 +631,8 @@ raop_rtp_mirror_thread(void *arg)
                 float height_0 = byteutils_get_float(packet, 20);
                 float width_source = byteutils_get_float(packet, 40);    // duplication of width_0
                 float height_source = byteutils_get_float(packet, 44);   // duplication of height_0
-                float unknown_w = byteutils_get_float(packet, 48);
-                float unknown_h = byteutils_get_float(packet, 52);
+                float x_offset = byteutils_get_float(packet, 48);
+                float y_offset = byteutils_get_float(packet, 52);
                 float width = byteutils_get_float(packet, 56);
                 float height = byteutils_get_float(packet, 60);
 
@@ -604,12 +640,9 @@ raop_rtp_mirror_thread(void *arg)
                 logger_log(raop_rtp_mirror->logger, LOGGER_DEBUG, "raop_rtp_mirror: Unexpected : data  %f,"
                            " %f != width_source = %f, height_source = %f", width_0, height_0, width_source, height_source);
                 }
-                logger_log(raop_rtp_mirror->logger, LOGGER_DEBUG, "raop_rtp_mirror: unidentified extra header data  %f, %f", unknown_w, unknown_h);
-                if (raop_rtp_mirror->callbacks.video_report_size) {
-                    raop_rtp_mirror->callbacks.video_report_size(raop_rtp_mirror->callbacks.cls, &width_source, &height_source, &width, &height);
-                }
-                logger_log(raop_rtp_mirror->logger, LOGGER_DEBUG, "raop_rtp_mirror width_source = %f height_source = %f width = %f height = %f",
-                           width_source, height_source, width, height);
+                logger_log(raop_rtp_mirror->logger, LOGGER_DEBUG,
+                           "raop_rtp_mirror width_source = %f height_source = %f x_offset = %f y_offset = %f width = %f height = %f",
+                           width_source, height_source, x_offset, y_offset, width, height);
 
                 if (payload_size == 0) {
                     logger_log(raop_rtp_mirror->logger, LOGGER_ERR, "raop_rtp_mirror: received type 0x01 packet with no payload:\n"
@@ -618,19 +651,23 @@ raop_rtp_mirror_thread(void *arg)
                     unsupported_codec = true;
                     break;
                 }
-                if (sps_pps) {
-                    free(sps_pps);
-                    sps_pps = NULL;
-                }
                 /* test for a H265 VPS/SPS/PPS */
                 unsigned char hvc1[] = { 0x68, 0x76, 0x63, 0x31 };
 
+                if (payload_size < 8) {
+                    logger_log(raop_rtp_mirror->logger, LOGGER_ERR, "raop_rtp_mirror: type 0x01 payload too short (%d)", payload_size);
+                    /* ignore this packet */
+                    break;
+                }
                 if (!memcmp(payload + 4, hvc1, 4)) {
                     /* hvc1 HECV detected */
                     if (codec == VIDEO_CODEC_UNKNOWN) {
                         codec = VIDEO_CODEC_H265;
                         h265_video = true;
-                        if (raop_rtp_mirror->callbacks.video_set_codec(raop_rtp_mirror->callbacks.cls, codec) < 0) {
+                        if (raop_rtp_mirror->callbacks.video_set_codec_and_size(raop_rtp_mirror->callbacks.cls, codec,
+                                                                                (unsigned short) width_source, (unsigned short) height_source,
+                                                                                (unsigned short) x_offset, (unsigned short) y_offset,
+                                                                                (unsigned short) width, (unsigned short) height)  < 0) {
                             logger_log(raop_rtp_mirror->logger, LOGGER_ERR, "failed to set video codec as H265 ");
                             /* drop connection */
                             conn_reset = true;
@@ -647,6 +684,14 @@ raop_rtp_mirror_thread(void *arg)
                     unsigned char pps_start_code[] = { 0xa2, 0x00, 0x01, 0x00 };
 
                     unsigned char * ptr = payload + 0x75;
+                    const unsigned char *payload_end = payload + payload_size;
+                    /* every VPS/SPS/PPS record is a 5-byte header plus its data; the sizes
+                     * come from the client, so none may reach past the payload */
+                    if (payload_size < 0x75 + 5) {
+                        logger_log(raop_rtp_mirror->logger, LOGGER_ERR, "HEVC VPS/SPS/PPS payload too short (%d)", payload_size);
+                        /* ignore this packet */
+                        break;
+                    }
  
                     if (memcmp(ptr, vps_start_code, 4)) {
                         logger_log(raop_rtp_mirror->logger, LOGGER_ERR, "non-conforming HEVC VPS/SPS/PPS payload (VPS)");
@@ -655,6 +700,11 @@ raop_rtp_mirror_thread(void *arg)
                     }
                     short vps_size = byteutils_get_short_be(ptr, 3);
                     ptr += 5;
+                    if (vps_size < 0 || payload_end - ptr < (long) vps_size + 5) {
+                        logger_log(raop_rtp_mirror->logger, LOGGER_ERR, "HEVC VPS size %d does not fit the payload", vps_size);
+                        /* ignore this packet */
+                        break;
+                    }
                     unsigned char *vps = ptr;
                     if (logger_debug) {
                         char *str = utils_data_to_string(vps, vps_size, 16);
@@ -669,6 +719,11 @@ raop_rtp_mirror_thread(void *arg)
                     }
                     short sps_size = byteutils_get_short_be(ptr, 3);
                     ptr += 5;
+                    if (sps_size < 0 || payload_end - ptr < (long) sps_size + 5) {
+                        logger_log(raop_rtp_mirror->logger, LOGGER_ERR, "HEVC SPS size %d does not fit the payload", sps_size);
+                        /* ignore this packet */
+                        break;
+                    }
                     unsigned char *sps = ptr;
                     if (logger_debug) {
                         char *str = utils_data_to_string(sps, sps_size, 16);
@@ -683,33 +738,48 @@ raop_rtp_mirror_thread(void *arg)
                     }
                     short pps_size = byteutils_get_short_be(ptr, 3);
                     ptr += 5;
+                    if (pps_size < 0 || payload_end - ptr < (long) pps_size) {
+                        logger_log(raop_rtp_mirror->logger, LOGGER_ERR, "HEVC PPS size %d does not fit the payload", pps_size);
+                        /* ignore this packet */
+                        break;
+                    }
                     unsigned char *pps = ptr;
                     if (logger_debug) {
                         char *str = utils_data_to_string(pps, pps_size, 16);
                         logger_log(raop_rtp_mirror->logger, LOGGER_INFO, "h265 pps size %d\n%s",pps_size, str);
                         free(str);
                     }
-
                     sps_pps_len = vps_size + sps_size + pps_size + 12;
-                    sps_pps = (unsigned char*) malloc(sps_pps_len);
-                    assert(sps_pps);
+                    if (sps_pps_len > sizeof(sps_pps)) {
+                        logger_log(raop_rtp_mirror->logger, LOGGER_ERR, "\nInvalid SPS+PPS length %zu exceeds limit %zu, aborting",
+                                   sps_pps_len, sizeof(sps_pps));
+                        break;
+                    }
                     ptr = sps_pps;
                     memcpy(ptr, nal_start_code, 4);
                     ptr += 4;
+			   
                     memcpy(ptr, vps, vps_size);
                     ptr += vps_size;
+			   
                     memcpy(ptr, nal_start_code, 4);
-                    ptr += 4;
+                    ptr += 4
+			   ;
                     memcpy(ptr, sps, sps_size);
                     ptr += sps_size;
+			   
                     memcpy(ptr, nal_start_code, 4);
                     ptr += 4;
+			   
                     memcpy(ptr, pps, pps_size);
                 } else {
                     if (codec == VIDEO_CODEC_UNKNOWN) {
                         codec = VIDEO_CODEC_H264;
                         h265_video = false;
-                        if (raop_rtp_mirror->callbacks.video_set_codec(raop_rtp_mirror->callbacks.cls, codec) < 0) {
+                        if (raop_rtp_mirror->callbacks.video_set_codec_and_size(raop_rtp_mirror->callbacks.cls, codec,
+                                                                                (unsigned short) width_source, (unsigned short) height_source,
+                                                                                (unsigned short) x_offset, (unsigned short) y_offset,
+                                                                                (unsigned short) width, (unsigned short) height)  < 0) {
                             logger_log(raop_rtp_mirror->logger, LOGGER_ERR, "failed to set video codec as H264 ");
                             /* drop connection */
                             conn_reset = true;
@@ -721,9 +791,25 @@ raop_rtp_mirror_thread(void *arg)
                         conn_reset = true;
                         break;
                     }
+                    /* sizes come from the client: both NALs must lie inside the payload */
+                    if (payload_size < 11) {
+                        logger_log(raop_rtp_mirror->logger, LOGGER_ERR, "H264 SPS/PPS payload too short (%d)", payload_size);
+                        /* ignore this packet */
+                        break;
+                    }
                     short sps_size = byteutils_get_short_be(payload,6);
+                    if (sps_size < 0 || (long) sps_size + 11 > payload_size) {
+                        logger_log(raop_rtp_mirror->logger, LOGGER_ERR, "H264 SPS size %d does not fit the payload (%d)", sps_size, payload_size);
+                        /* ignore this packet */
+                        break;
+                    }
                     unsigned char *sequence_parameter_set = payload + 8;
                     short pps_size = byteutils_get_short_be(payload, sps_size + 9);
+                    if (pps_size < 0 || (long) sps_size + 11 + pps_size > payload_size) {
+                        logger_log(raop_rtp_mirror->logger, LOGGER_ERR, "H264 PPS size %d does not fit the payload (%d)", pps_size, payload_size);
+                        /* ignore this packet */
+                        break;
+                    }
                     unsigned char *picture_parameter_set = payload + sps_size + 11;
                     int data_size = 6;
                     if (logger_debug) {
@@ -752,14 +838,23 @@ raop_rtp_mirror_thread(void *arg)
 
                     // Copy the sps and pps into a buffer to prepend to the next NAL unit.
                     sps_pps_len = sps_size + pps_size + 8;
-                    sps_pps = (unsigned char*) malloc(sps_pps_len);
-                    assert(sps_pps);
-                    memcpy(sps_pps, nal_start_code, 4);
-                    memcpy(sps_pps + 4, sequence_parameter_set, sps_size);
-                    memcpy(sps_pps + sps_size + 4, nal_start_code, 4); 
-                    memcpy(sps_pps + sps_size + 8, payload + sps_size + 11, pps_size);
+                    if (sps_pps_len > sizeof(sps_pps)) {
+                        logger_log(raop_rtp_mirror->logger, LOGGER_ERR, "\nInvalid SPS+PPS length %zu exceeds limit %zu, aborting",
+                                   sps_pps_len, sizeof(sps_pps));
+                        break;
+                    }
+                    unsigned char *ptr = sps_pps;
+                    memcpy(ptr, nal_start_code, 4);
+                    ptr += 4;
+
+                    memcpy(ptr, sequence_parameter_set, sps_size);
+                    ptr += sps_size;
+
+                    memcpy(ptr, nal_start_code, 4);
+                    ptr += 4;
+
+                    memcpy(ptr, picture_parameter_set, pps_size);
                 }
-                prepend_sps_pps = true;
                 // h264codec_t h264;
                 // h264.version = payload[0];
                 // h264.profile_high = payload[1];
@@ -803,14 +898,15 @@ raop_rtp_mirror_thread(void *arg)
                         }
                     }
                     if (plist_size) {
-                        char *plist_xml = NULL;
-                        uint32_t plist_len = 0;
-                        plist_t root_node = NULL;
-                        plist_from_bin((char *) payload, plist_size, &root_node);
                         if (raop_rtp_mirror->show_client_FPS_data) {
+                            char *plist_xml = NULL;
+                            uint32_t plist_len = 0;
+                            plist_t root_node = NULL;
+                            plist_from_bin((char *) payload, plist_size, &root_node);
                             plist_to_xml(root_node, &plist_xml, &plist_len);
                             logger_log(raop_rtp_mirror->logger, LOGGER_INFO, "%s", plist_xml);
                             free(plist_xml);
+                            plist_free(root_node);
                         }
                     }
                 }
@@ -830,28 +926,20 @@ raop_rtp_mirror_thread(void *arg)
             }
         }
     }
-    /* Close the stream file descriptor */
-    if (stream_fd != -1) {
-        CLOSESOCKET(stream_fd);
+    if (payload) {
+        free(payload);
     }
+    /* Close the stream file descriptor */
+    if (stream_fd != -1) close_mirror_stream(raop_rtp_mirror, stream_fd);
 
     // Ensure running reflects the actual state
     MUTEX_LOCK(raop_rtp_mirror->run_mutex);
     raop_rtp_mirror->running = false;
     MUTEX_UNLOCK(raop_rtp_mirror->run_mutex);
-    if (raop_rtp_mirror->callbacks.mirror_video_running) {
-        raop_rtp_mirror->callbacks.mirror_video_running(raop_rtp_mirror->callbacks.cls, false);
-    }
-
     logger_log(raop_rtp_mirror->logger, LOGGER_DEBUG, "raop_rtp_mirror exiting TCP thread");
-    if (conn_reset&& raop_rtp_mirror->callbacks.conn_reset) {
-        raop_rtp_mirror->callbacks.conn_reset(raop_rtp_mirror->callbacks.cls, 1);
-    }
-
-    if (unsupported_codec) {
-        CLOSESOCKET(raop_rtp_mirror->mirror_data_sock);
-        raop_rtp_mirror_stop(raop_rtp_mirror);
-        raop_rtp_mirror->callbacks.video_reset(raop_rtp_mirror->callbacks.cls, RESET_TYPE_RTP_SHUTDOWN);
+    if ((conn_reset || unsupported_codec) && raop_rtp_mirror->callbacks.conn_reset) {
+        // Let the owner join all producers before replacing a failed pipeline.
+        raop_rtp_mirror->callbacks.conn_reset(raop_rtp_mirror->callbacks.cls, conn_reset ? 1 : 0);
     }
 
     return 0;
@@ -899,7 +987,7 @@ raop_rtp_mirror_start(raop_rtp_mirror_t *raop_rtp_mirror, unsigned short *mirror
     raop_rtp_mirror->show_client_FPS_data = show_client_FPS_data;
 
     MUTEX_LOCK(raop_rtp_mirror->run_mutex);
-    if (raop_rtp_mirror->running || !raop_rtp_mirror->joined) {
+    if (raop_rtp_mirror->running || raop_rtp_mirror->joined != 1) {
         MUTEX_UNLOCK(raop_rtp_mirror->run_mutex);
         return;
     }
@@ -911,6 +999,7 @@ raop_rtp_mirror_start(raop_rtp_mirror_t *raop_rtp_mirror, unsigned short *mirror
      
     raop_rtp_mirror->mirror_data_lport = *mirror_data_lport;
     if (raop_rtp_mirror_init_socket(raop_rtp_mirror, use_ipv6) < 0) {
+        *mirror_data_lport = 0;
         logger_log(raop_rtp_mirror->logger, LOGGER_ERR, "raop_rtp_mirror initializing socket failed");
         MUTEX_UNLOCK(raop_rtp_mirror->run_mutex);
         return;
@@ -920,28 +1009,30 @@ raop_rtp_mirror_start(raop_rtp_mirror_t *raop_rtp_mirror, unsigned short *mirror
     /* Create the thread and initialize running values */
     raop_rtp_mirror->running = 1;
     raop_rtp_mirror->joined = 0;
-    if (raop_rtp_mirror->callbacks.mirror_video_running) {
-        raop_rtp_mirror->callbacks.mirror_video_running(raop_rtp_mirror->callbacks.cls, true);
-    }
-
     THREAD_CREATE(raop_rtp_mirror->thread_mirror, raop_rtp_mirror_thread, raop_rtp_mirror);
+    if (!raop_rtp_mirror->thread_mirror) {
+        *mirror_data_lport = 0;
+        raop_rtp_mirror->running = 0;
+        raop_rtp_mirror->joined = 1;
+        CLOSESOCKET(raop_rtp_mirror->mirror_data_sock);
+        raop_rtp_mirror->mirror_data_sock = -1;
+        logger_log(raop_rtp_mirror->logger, LOGGER_ERR, "raop_rtp_mirror could not create thread");
+    }
     MUTEX_UNLOCK(raop_rtp_mirror->run_mutex);
 }
 
 void raop_rtp_mirror_stop(raop_rtp_mirror_t *raop_rtp_mirror) {
     assert(raop_rtp_mirror);
 
-    /* Check that we are running and thread is not
-     * joined (should never be while still running) */
     MUTEX_LOCK(raop_rtp_mirror->run_mutex);
-    if (!raop_rtp_mirror->running || raop_rtp_mirror->joined) {
+    if (raop_rtp_mirror->joined || pthread_equal(pthread_self(), raop_rtp_mirror->thread_mirror)) {
         MUTEX_UNLOCK(raop_rtp_mirror->run_mutex);
         return;
     }
+    raop_rtp_mirror->joined = THREAD_JOINING;
     raop_rtp_mirror->running = 0;
     MUTEX_UNLOCK(raop_rtp_mirror->run_mutex);
 
-    /* Join the thread */
     THREAD_JOIN(raop_rtp_mirror->thread_mirror);
 
     if (raop_rtp_mirror->mirror_data_sock != -1) {

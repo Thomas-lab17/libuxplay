@@ -1,7 +1,7 @@
-> **Engine fork for [AirPlay-Windows](https://github.com/Thomas-lab17/AirPlay-Windows)** — this is the
+> **Engine fork for [AirPlay-Windows](https://github.com/MeowIce/AirPlay-Windows)** — this is the
 > UxPlay engine library used by AirPlay-Windows, a Windows AirPlay mirror/audio receiver.
-> It tracks upstream [FDH2/UxPlay](https://github.com/FDH2/UxPlay) (currently past v1.73.6,
-> toward v1.74) plus Windows/ARM64 build fixes (arch-aware Bonjour SDK linking). The wrapper
+> Based on [UxPlay 1.74 Experimental, commit 026f9ba](https://github.com/FDH2/UxPlay/commit/026f9ba0a59d41002958e32f594c50d4be12c687),
+> with Windows power management and architecture-aware Bonjour SDK linking. The wrapper
 > builds it with `-DUSE_DNS_SD=1` against the Bonjour SDK. Upstream documentation follows below.
 >
 # UxPlay 1.74 (Experimental): AirPlay-Mirror and AirPlay-Audio server for Linux, macOS, and Unix (also runs on Windows).
@@ -87,7 +87,9 @@
 
 ## Highlights:
 
--   GPLv3, open source.
+-   GPLv3 (or at your option, any later version), open source.
+    (Code in subdirectory `/lib`, and some of its subdirectories, is LGPL v2.1 or later: see source code)
+
 -   Originally supported only AirPlay Mirror protocol, now has added
     support for AirPlay Audio-only (Apple Lossless ALAC) streaming from
     current iOS/iPadOS clients. **Now with support for Airplay HLS
@@ -500,7 +502,7 @@ package](#building-an-installable-rpm-package).
 First-time RPM builders should first install the rpm-build and
 rpmdevtools packages, then create the rpmbuild tree with
 "`rpmdev-setuptree`". Then download and copy uxplay.spec into `~/rpmbuild/SPECS`. In
-that directory, run "`pmdev-spectool -g -R  uxplay.spec`" to download the corresponding
+that directory, run "`rpmdev-spectool -g -R  uxplay.spec`" to download the corresponding
 source file `uxplay-*.tar.gz` into `~/rpmbuild/SOURCES`
 ("rpmdev-spectool" may also be just called "spectool"); then run
 "`rpmbuild -ba uxplay.spec`" (you will need to install any required
@@ -1192,6 +1194,17 @@ _This method must be activated in the Windows Registry:  using
 regedit, find the Registry section 'HKEY_Current_User/Control Panel/Input Method",
 and add a new Key "EnableHexNumpad" with value "1", then reboot the computer._
 
+**New (in v1.74)**: A reworked NTP subsystem that can use kernel (as opposed to user-space) packet arrival timestamps,
+for higher NTP accuracy.   Supported on most  modern Windows systems.  A console
+message when UxPlay connects with a client, and starts NTP, may tell you that Windows on your server suppports kernel timestamps,
+but they are not yet enabled.   To enable: use Windows PowerShell as an Administrator, and issue the command
+
+```
+Set-NetAdapterAdvancedProperty -Name "<name>" -DisplayName "Software Timestamp" -DisplayValue "RxAll"
+```
+Here "`<name>`" is the adapter name on Windows: _e.g._ "Ethernet", "Wi-Fi", "Ethernet 2", _etc_.	If your Windows system does **not** support kernel
+timestamps, you will see a message confirming this when  the "`uxplay -d`" debug option is used.  With this option you will also see the arrival
+times of NTP packets, flagged  as either  `(kernel)` or ``(clock)`` showing whether or not  kernel timestamps are being used.
 
 # Usage
 
@@ -1256,8 +1269,11 @@ followed by a list, any previous language selection is removed.
 **-slang \[list\]**. Similar to `-lang`, but specifies language preferences for subtitle languages.
 (If not present, preferences specified by  `-lang ...` will be used.)
 
-**-scrsv n**. (since 1.73) (So far, only implemented
-on Linux/*BSD systems using D-Bus). Inhibit the screensaver in the
+**-scrsv n**. On Windows, keep the display and PC awake during mirroring and
+media playback, including audio-only streams (`1`, the default). Set `0` to
+leave idle timeouts unchanged or `2` to stay awake even when idle.
+
+On Linux/*BSD systems using D-Bus, inhibit the screensaver in the
 absence of keyboard input (e.g., while watching video), using the
 org.freedesktop.ScreenSaver D-Bus service:
 n = 0: (off) n= 1 (on during video activity) n=2 (always on).
@@ -2209,9 +2225,10 @@ introduced 2017, running tvOS 12.2.1), so it does not seem to matter
 what version UxPlay claims to be.
 
 # Changelog
-1.74  2026-06-21  Optional minimal internal mDNSResponder to replace
+1.74  2026-09-14  Optional minimal internal mDNSResponder to replace
 Bonjour/Avahi.  Reworked language selection for HLS video.  Added AWDL direct
-connection option (only for macOS hosts).
+connection option (only for macOS hosts).  Added use of kernel timestamps
+for NTP, and a rebuilt NTP subsystem.
 
 1.73.6 2026-03-22  Fix "not a socket" message uxplay bug.
 Futher uxplay-beacon.py improvements (Only use GLib in BlueZ module)

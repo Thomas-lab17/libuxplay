@@ -24,7 +24,7 @@
 #include <gst/gst.h>
 #include <gst/app/gstappsrc.h>
 #include "audio_renderer.h"
-#define SECOND_IN_NSECS 1000000000UL
+#define SECOND_IN_NSECS 1000000000ULL
 
 #define NFORMATS 2     /* set to 4 to enable AAC_LD and PCM:  allowed, but  never seen in real-world use */
 
@@ -41,6 +41,7 @@ static gboolean async = FALSE;
 static gboolean vsync = FALSE;
 static gboolean sync = FALSE;
 static gboolean audio_rtp = FALSE;
+static gdouble volume_level = 1.0;
 
 typedef struct audio_renderer_s {
     GstElement *appsrc; 
@@ -205,6 +206,9 @@ void audio_renderer_init(logger_t *render_logger, const char* audiosink, const b
         renderer_type[i]->bus = gst_element_get_bus(renderer_type[i]->pipeline);
         renderer_type[i]->appsrc = gst_bin_get_by_name (GST_BIN (renderer_type[i]->pipeline), "audio_source");
         renderer_type[i]->volume = gst_bin_get_by_name (GST_BIN (renderer_type[i]->pipeline), "volume");
+        if (renderer_type[i]->volume) {
+            g_object_set(renderer_type[i]->volume, "volume", volume_level, NULL);
+        }
         switch (i) {
         case 0:
             caps =  gst_caps_from_string(aac_eld_caps);
@@ -234,8 +238,8 @@ void audio_renderer_init(logger_t *render_logger, const char* audiosink, const b
         g_string_free(launch, TRUE);
         g_object_set(renderer_type[i]->appsrc, "caps", caps, "stream-type", 0, "is-live", TRUE, "format", GST_FORMAT_TIME, NULL);
         gst_caps_unref(caps);
-        g_object_unref(clock);
     }
+    g_object_unref(clock);
 }
 
 void audio_renderer_stop() {
@@ -307,7 +311,7 @@ void  audio_renderer_start(unsigned char *ct) {
 void audio_renderer_render_buffer(unsigned char* data, int *data_len, unsigned short *seqnum, uint64_t *ntp_time) {
     GstBuffer *buffer = NULL;
 
-    if (!render_audio) return;    /* do nothing unless render_audio == TRUE */
+    if (!render_audio || !renderer || !data || !data_len || *data_len <= 0 || !ntp_time) return;
 
     GstClockTime pts = (GstClockTime) *ntp_time ;    /* now in nsecs */
     //GstClockTimeDiff latency = GST_CLOCK_DIFF(gst_element_get_current_clock_time (renderer->appsrc), pts);
@@ -320,7 +324,6 @@ void audio_renderer_render_buffer(unsigned char* data, int *data_len, unsigned s
             return;
         }
     }
-    if (data_len == 0 || renderer == NULL) return;
 
     /* all audio received seems to be either ct = 8 (AAC_ELD 44100/2 spf 460 ) AirPlay Mirror protocol *
      * or ct = 2 (ALAC 44100/16/2 spf 352) AirPlay protocol.                                           *
@@ -338,25 +341,22 @@ void audio_renderer_render_buffer(unsigned char* data, int *data_len, unsigned s
     gst_buffer_fill(buffer, 0, data, *data_len);
     bool valid = false;
     switch (renderer->ct){
-    case 8: /*AAC-ELD*/
-        switch (data[0]){
-        case 0x8c:
-        case 0x8d:
-        case 0x8e:
-        case 0x80:
-        case 0x81:
-        case 0x82:
-            valid = true;
-            break;          
-        default:
-            valid = false;
-            break;
+    case 8: /*AAC-ELD (44100/2), raw ISO/IEC 14496-3 access units*/
+        /* Top 3 bits (id_syn_ele):
+         *   4 (100xxxxx -> 0x80..0x9F): ID_DSE (Apple AudioToolbox 0x80..0x82, 0x8c..0x8e;
+         *                                       also libfdk-aac active frames 0x81..0x82)
+         *   1 (001xxxxx -> 0x20..0x3F): ID_CPE (standard stereo element)
+         *   0 (000xxxxx -> 0x00..0x1F): ID_SCE (mono / ELDv2 / libfdk-aac silence 0x14)
+         */
+        {
+            unsigned char syn_ele = data[0] >> 5;
+            valid = (syn_ele == 4 || syn_ele == 1 || syn_ele == 0);
         }
         break;
-    case 2: /*ALAC*/
+    case 2: /*ALAC (44100/16/2*/
         valid = (data[0] == 0x20);
         break;
-    case 4:  /*AAC_LC */
+    case 4:  /*AAC_LC (ADTS)*/
         valid = (data[0] == 0xff );
  	break;
     default:
@@ -368,6 +368,7 @@ void audio_renderer_render_buffer(unsigned char* data, int *data_len, unsigned s
     } else {
         logger_log(logger, LOGGER_ERR, "*** ERROR invalid  audio frame (compression_type %d) skipped ", renderer->ct);
         logger_log(logger, LOGGER_ERR, "***       first byte of invalid frame was  0x%2.2x ", (unsigned int) data[0]);
+        gst_buffer_unref(buffer);
     }
 }
 
@@ -377,15 +378,22 @@ void audio_renderer_set_volume(double volume) {
     }
     volume = (volume > 10.0) ? 10.0 : volume;
     volume = (volume < 0.0) ? 0.0 : volume;
-    g_object_set(renderer->volume, "volume", volume, NULL);
+    volume_level = (gdouble) volume;
+    for (int i = 0; i < NFORMATS; i++) {
+        if (renderer_type[i] && renderer_type[i]->volume) {
+            g_object_set(renderer_type[i]->volume, "volume", volume_level, NULL);
+        }
+    }
 }
 
 void audio_renderer_flush() {
 }
 
 void audio_renderer_destroy() {
-    audio_renderer_stop();
     for (int i = 0; i < NFORMATS ; i++ ) {
+        renderer = renderer_type[i];
+        if (!renderer) continue;
+        audio_renderer_stop();
         gst_object_unref (renderer_type[i]->bus);
         renderer_type[i]->bus = NULL;
         gst_object_unref (renderer_type[i]->volume);
@@ -395,6 +403,7 @@ void audio_renderer_destroy() {
         gst_object_unref (renderer_type[i]->pipeline);
         renderer_type[i]->pipeline = NULL;
         free(renderer_type[i]);
+        renderer_type[i] = NULL;
     }
 }
 
@@ -404,15 +413,15 @@ static gboolean gstreamer_audio_pipeline_bus_callback(GstBus *bus, GstMessage *m
         GError *err = NULL;
         gchar *debug = NULL;
         gst_message_parse_error (message, &err, &debug);
-        logger_log(logger, LOGGER_INFO, "GStreamer error (audio): %s %s", GST_MESSAGE_SRC_NAME(message),err->message);
-        g_error_free(err);
+        logger_log(logger, LOGGER_INFO, "GStreamer error (audio): %s %s", GST_MESSAGE_SRC_NAME(message), err ? err->message : "unknown error");
+        g_clear_error(&err);
         g_free(debug);
-        if (renderer->appsrc) {
-            gst_app_src_end_of_stream (GST_APP_SRC(renderer->appsrc));
-        }
+        audio_renderer_t *owner = renderer;
+        if (!owner || owner->bus != bus) break;
+        if (owner->appsrc) gst_app_src_end_of_stream (GST_APP_SRC(owner->appsrc));
         gst_bus_set_flushing(bus, TRUE);
-        gst_element_set_state (renderer->pipeline, GST_STATE_READY);
-        g_main_loop_quit( (GMainLoop *) loop);
+        gst_element_set_state (owner->pipeline, GST_STATE_READY);
+        if (loop) g_main_loop_quit((GMainLoop *) loop);
 	break;
     }
     case GST_MESSAGE_EOS:

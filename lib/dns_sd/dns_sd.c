@@ -87,6 +87,8 @@ typedef DNSServiceErrorType (DNSSD_STDCALL *DNSServiceRegister_t)
                 void                                *context
         );
 typedef void (DNSSD_STDCALL *DNSServiceRefDeallocate_t)(DNSServiceRef sdRef);
+typedef int (DNSSD_STDCALL *DNSServiceRefSockFD_t)(DNSServiceRef sdRef);
+typedef DNSServiceErrorType (DNSSD_STDCALL *DNSServiceProcessResult_t)(DNSServiceRef sdRef);
 typedef void (DNSSD_STDCALL *TXTRecordCreate_t)
         (
                 TXTRecordRef     *txtRecord,
@@ -114,6 +116,8 @@ typedef struct dnssd_private_s {
 
     DNSServiceRegister_t       DNSServiceRegister;
     DNSServiceRefDeallocate_t  DNSServiceRefDeallocate;
+    DNSServiceRefSockFD_t      DNSServiceRefSockFD;       /* optional: NULL on Windows */
+    DNSServiceProcessResult_t  DNSServiceProcessResult;   /* optional: NULL on Windows */
     TXTRecordCreate_t          TXTRecordCreate;
     TXTRecordSetValue_t        TXTRecordSetValue;
     TXTRecordGetLength_t       TXTRecordGetLength;
@@ -122,11 +126,21 @@ typedef struct dnssd_private_s {
 
     TXTRecordRef raop_record;
     TXTRecordRef airplay_record;
+    int raop_record_valid;
+    int airplay_record_valid;
 
     DNSServiceRef raop_service;
     DNSServiceRef airplay_service;
 
 } dnssd_private_t;
+
+/* --- Dummy Callback to prevent Avahi/DBus from leaking OutgoingBytes --- */
+static void DNSSD_STDCALL 
+dnssd_register_dummy_callback(DNSServiceRef sdRef, DNSServiceFlags flags, DNSServiceErrorType errorCode,
+                              const char *name, const char *regtype, const char *domain, void *context) 
+{
+    (void)sdRef; (void)flags; (void)errorCode; (void)name; (void)regtype; (void)domain; (void)context;
+}
 
 void *
 dnssd_private_init(dnssd_t *dnssd_public, int *error)
@@ -148,6 +162,8 @@ dnssd_private_init(dnssd_t *dnssd_public, int *error)
     }
     dnssd->DNSServiceRegister = (DNSServiceRegister_t)GetProcAddress(dnssd->module, "DNSServiceRegister");
     dnssd->DNSServiceRefDeallocate = (DNSServiceRefDeallocate_t)GetProcAddress(dnssd->module, "DNSServiceRefDeallocate");
+    dnssd->DNSServiceRefSockFD = (DNSServiceRefSockFD_t)GetProcAddress(dnssd->module, "DNSServiceRefSockFD");
+    dnssd->DNSServiceProcessResult = (DNSServiceProcessResult_t)GetProcAddress(dnssd->module, "DNSServiceProcessResult");
     dnssd->TXTRecordCreate = (TXTRecordCreate_t)GetProcAddress(dnssd->module, "TXTRecordCreate");
     dnssd->TXTRecordSetValue = (TXTRecordSetValue_t)GetProcAddress(dnssd->module, "TXTRecordSetValue");
     dnssd->TXTRecordGetLength = (TXTRecordGetLength_t)GetProcAddress(dnssd->module, "TXTRecordGetLength");
@@ -171,6 +187,8 @@ dnssd_private_init(dnssd_t *dnssd_public, int *error)
     }
     dnssd->DNSServiceRegister = (DNSServiceRegister_t)dlsym(dnssd->module, "DNSServiceRegister");
     dnssd->DNSServiceRefDeallocate = (DNSServiceRefDeallocate_t)dlsym(dnssd->module, "DNSServiceRefDeallocate");
+    dnssd->DNSServiceRefSockFD = (DNSServiceRefSockFD_t)dlsym(dnssd->module, "DNSServiceRefSockFD");
+    dnssd->DNSServiceProcessResult = (DNSServiceProcessResult_t)dlsym(dnssd->module, "DNSServiceProcessResult");
     dnssd->TXTRecordCreate = (TXTRecordCreate_t)dlsym(dnssd->module, "TXTRecordCreate");
     dnssd->TXTRecordSetValue = (TXTRecordSetValue_t)dlsym(dnssd->module, "TXTRecordSetValue");
     dnssd->TXTRecordGetLength = (TXTRecordGetLength_t)dlsym(dnssd->module, "TXTRecordGetLength");
@@ -188,6 +206,8 @@ dnssd_private_init(dnssd_t *dnssd_public, int *error)
 #else
     dnssd->DNSServiceRegister = &DNSServiceRegister;
     dnssd->DNSServiceRefDeallocate = &DNSServiceRefDeallocate;
+    dnssd->DNSServiceRefSockFD = &DNSServiceRefSockFD;
+    dnssd->DNSServiceProcessResult = &DNSServiceProcessResult;
     dnssd->TXTRecordCreate = &TXTRecordCreate;
     dnssd->TXTRecordSetValue = &TXTRecordSetValue;
     dnssd->TXTRecordGetLength = &TXTRecordGetLength;
@@ -199,19 +219,53 @@ dnssd_private_init(dnssd_t *dnssd_public, int *error)
 }
 
 void
-dnssd_private_destroy(void *private)
+dnssd_private_unregister(void *dnssd_private)
 {
-    if (private) {
-        dnssd_private_t *dnssd = (dnssd_private_t *) private;
-#ifdef WIN32
-        FreeLibrary(dnssd->module);
-#elif USE_LIBDL
-        dlclose(dnssd->module);
-#endif
-        free(dnssd);
+    dnssd_private_t *dnssd = (dnssd_private_t *) dnssd_private;
+    if (!dnssd) {
+        return;
+    }
+
+    if (dnssd->airplay_service) {
+        dnssd->DNSServiceRefDeallocate(dnssd->airplay_service);
+        dnssd->airplay_service = NULL;
+    }
+    if (dnssd->airplay_record_valid) {
+        dnssd->TXTRecordDeallocate(&dnssd->airplay_record);
+        dnssd->airplay_record_valid = 0;
+    }
+
+    if (dnssd->raop_service) {
+        dnssd->DNSServiceRefDeallocate(dnssd->raop_service);
+        dnssd->raop_service = NULL;
+    }
+    if (dnssd->raop_record_valid) {
+        dnssd->TXTRecordDeallocate(&dnssd->raop_record);
+        dnssd->raop_record_valid = 0;
     }
 }
 
+void
+dnssd_private_destroy(void *dnssd_private)
+{
+    dnssd_private_t *dnssd = (dnssd_private_t *) dnssd_private;
+    if (!dnssd) {
+        return;
+    }
+
+    dnssd_private_unregister(dnssd);
+
+#ifdef WIN32
+    if (dnssd->module) {
+        FreeLibrary(dnssd->module);
+    }
+#elif USE_LIBDL
+    if (dnssd->module) {
+        dlclose(dnssd->module);
+    }
+#endif
+    free(dnssd);
+}
 int
 dnssd_register_raop(dnssd_t *dnssd_public, unsigned short port)
 {
@@ -225,6 +279,15 @@ dnssd_register_raop(dnssd_t *dnssd_public, unsigned short port)
     DNSServiceFlags flags = 0;
     uint32_t interface_index = 0;
 
+    if (dnssd->raop_service) {
+        dnssd->DNSServiceRefDeallocate(dnssd->raop_service);
+        dnssd->raop_service = NULL;
+    }
+    if (dnssd->raop_record_valid) {
+        dnssd->TXTRecordDeallocate(&dnssd->raop_record);
+        dnssd->raop_record_valid = 0;
+    }
+    
 #if defined(__APPLE__) && defined(UXPLAY_HAVE_APPLE_P2P)
     /* p2p support (macOS only) 
      * Keep the normal registrations and opt into both Apple P2P families.
@@ -237,7 +300,23 @@ dnssd_register_raop(dnssd_t *dnssd_public, unsigned short port)
 
     snprintf(features, sizeof(features), "0x%X,0x%X", dnssd_public->features1, dnssd_public->features2);
 
+    /* Convert hardware address to string */
+    if (utils_hwaddr_raop(servname, sizeof(servname), dnssd_public->hw_addr, dnssd_public->hw_addr_len) < 0) {
+        /* FIXME: handle better */
+        return -1;
+    }
+
+    /* Check that we have bytes for 'hw@name' format */
+    if (sizeof(servname) < strlen(servname) + 1 + dnssd_public->name_len + 1) {
+        /* FIXME: handle better */
+        return -2;
+    }
+
+    strncat(servname, "@", sizeof(servname)-strlen(servname)-1);
+    strncat(servname, dnssd_public->name, sizeof(servname)-strlen(servname)-1);
+    
     dnssd->TXTRecordCreate(&dnssd->raop_record, 0, NULL);
+    dnssd->raop_record_valid = 1;
     dnssd->TXTRecordSetValue(&dnssd->raop_record, "ch", strlen(RAOP_CH), RAOP_CH);
     dnssd->TXTRecordSetValue(&dnssd->raop_record, "cn", strlen(RAOP_CN), RAOP_CN);
     dnssd->TXTRecordSetValue(&dnssd->raop_record, "da", strlen(RAOP_DA), RAOP_DA);
@@ -273,21 +352,6 @@ dnssd_register_raop(dnssd_t *dnssd_public, unsigned short port)
     dnssd->TXTRecordSetValue(&dnssd->raop_record, "vn", strlen(RAOP_VN), RAOP_VN);
     dnssd->TXTRecordSetValue(&dnssd->raop_record, "pk", strlen(dnssd_public->pk), dnssd_public->pk);
 
-    /* Convert hardware address to string */
-    if (utils_hwaddr_raop(servname, sizeof(servname), dnssd_public->hw_addr, dnssd_public->hw_addr_len) < 0) {
-        /* FIXME: handle better */
-        return -1;
-    }
-
-    /* Check that we have bytes for 'hw@name' format */
-    if (sizeof(servname) < strlen(servname) + 1 + dnssd_public->name_len + 1) {
-        /* FIXME: handle better */
-        return -2;
-    }
-
-    strncat(servname, "@", sizeof(servname)-strlen(servname)-1);
-    strncat(servname, dnssd_public->name, sizeof(servname)-strlen(servname)-1);
-
     /* Register the service */
     DNSServiceErrorType retval = dnssd->DNSServiceRegister(&dnssd->raop_service, flags, interface_index,
                                                           servname, "_raop._tcp",
@@ -295,8 +359,13 @@ dnssd_register_raop(dnssd_t *dnssd_public, unsigned short port)
                                                           htons(port),
                                                           dnssd->TXTRecordGetLength(&dnssd->raop_record),
                                                           dnssd->TXTRecordGetBytesPtr(&dnssd->raop_record),
-                                                          NULL, NULL);
+                                                          dnssd_register_dummy_callback,
+                                                          NULL);
 
+    if (retval != kDNSServiceErr_NoError) {
+        dnssd->raop_service = NULL;
+    }
+    
     return (int) retval;   /* error codes are listed in Apple's dns_sd.h */
 }
 
@@ -312,6 +381,15 @@ dnssd_register_airplay(dnssd_t *dnssd_public, unsigned short port)
     DNSServiceFlags flags = 0;
     uint32_t interface_index = 0;
 
+    if (dnssd->airplay_service) {
+        dnssd->DNSServiceRefDeallocate(dnssd->airplay_service);
+        dnssd->airplay_service = NULL;
+    }
+    if (dnssd->airplay_record_valid) {
+        dnssd->TXTRecordDeallocate(&dnssd->airplay_record);
+        dnssd->airplay_record_valid = 0;
+    }
+    
 #if defined(__APPLE__) && defined(UXPLAY_HAVE_APPLE_P2P)
     /* p2p support (macOS only) 
      * Keep the normal registrations and opt into both Apple P2P families.
@@ -332,6 +410,7 @@ dnssd_register_airplay(dnssd_t *dnssd_public, unsigned short port)
 
     // flags is a string representing a 20-bit flag (up to 3 hex digits)
     dnssd->TXTRecordCreate(&dnssd->airplay_record, 0, NULL);
+    dnssd->airplay_record_valid = 1;
     dnssd->TXTRecordSetValue(&dnssd->airplay_record, "deviceid", strlen(device_id), device_id);
     dnssd->TXTRecordSetValue(&dnssd->airplay_record, "features", strlen(features), features);
     switch (dnssd_public->pin_pw) {
@@ -362,7 +441,12 @@ dnssd_register_airplay(dnssd_t *dnssd_public, unsigned short port)
                                                            htons(port),
                                                            dnssd->TXTRecordGetLength(&dnssd->airplay_record),
                                                            dnssd->TXTRecordGetBytesPtr(&dnssd->airplay_record),
-                                                           NULL, NULL);
+                                                           dnssd_register_dummy_callback,
+                                                           NULL);
+
+    if (retval != kDNSServiceErr_NoError) {
+        dnssd->airplay_service = NULL;
+    }
 
     return (int) retval;   /* error codes are listed in Apple's dns_sd.h */
 }
@@ -375,6 +459,10 @@ dnssd_get_raop_txt(dnssd_t *dnssd_public, int *length)
     dnssd_private_t *dnssd = (dnssd_private_t *) dnssd_public->dnssd_private;    
     assert(length);
 
+    if (!dnssd->raop_record_valid) {
+        *length = 0;
+        return NULL;
+    }
     *length = dnssd->TXTRecordGetLength(&dnssd->raop_record);
     return dnssd->TXTRecordGetBytesPtr(&dnssd->raop_record);
 }
@@ -387,6 +475,10 @@ dnssd_get_airplay_txt(dnssd_t *dnssd_public, int *length)
     dnssd_private_t *dnssd = (dnssd_private_t *) dnssd_public->dnssd_private;    
     assert(length);
 
+    if (!dnssd->airplay_record_valid) {
+        *length = 0;
+        return NULL;
+    }
     *length = dnssd->TXTRecordGetLength(&dnssd->airplay_record);
     return dnssd->TXTRecordGetBytesPtr(&dnssd->airplay_record);
 }
@@ -398,15 +490,14 @@ dnssd_unregister_raop(dnssd_t *dnssd_public)
     assert(dnssd_public->dnssd_private);
     dnssd_private_t *dnssd = (dnssd_private_t *) dnssd_public->dnssd_private;    
 
-    if (!dnssd->raop_service) {
-        return;
+    if (dnssd->raop_service) {
+        dnssd->DNSServiceRefDeallocate(dnssd->raop_service);
+        dnssd->raop_service = NULL;
     }
-
-    /* Deallocate TXT record */
-    dnssd->TXTRecordDeallocate(&dnssd->raop_record);
-
-    dnssd->DNSServiceRefDeallocate(dnssd->raop_service);
-    dnssd->raop_service = NULL;
+    if (dnssd->raop_record_valid) {
+        dnssd->TXTRecordDeallocate(&dnssd->raop_record);
+        dnssd->raop_record_valid = 0;
+    }
 }
 
 void
@@ -416,15 +507,52 @@ dnssd_unregister_airplay(dnssd_t *dnssd_public)
     assert(dnssd_public->dnssd_private);
     dnssd_private_t *dnssd = (dnssd_private_t *) dnssd_public->dnssd_private;    
 
-    if (!dnssd->airplay_service) {
-        return;
+    if (dnssd->airplay_service) {
+        dnssd->DNSServiceRefDeallocate(dnssd->airplay_service);
+        dnssd->airplay_service = NULL;
     }
+    if (dnssd->airplay_record_valid) {
+        dnssd->TXTRecordDeallocate(&dnssd->airplay_record);
+        dnssd->airplay_record_valid = 0;
+    }
+}
 
-    /* Deallocate TXT record */
-    dnssd->TXTRecordDeallocate(&dnssd->airplay_record);
+static DNSServiceRef
+dnssd_service_ref(dnssd_private_t *dnssd, int service)
+{
+    switch (service) {
+    case DNSSD_SERVICE_RAOP:    return dnssd->raop_service;
+    case DNSSD_SERVICE_AIRPLAY: return dnssd->airplay_service;
+    default:                    return NULL;
+    }
+}
 
-    dnssd->DNSServiceRefDeallocate(dnssd->airplay_service);
-    dnssd->airplay_service = NULL;
+int
+dnssd_get_service_fd(dnssd_t *dnssd_public, int service)
+{
+    assert(dnssd_public);
+    assert(dnssd_public->dnssd_private);
+    dnssd_private_t *dnssd = (dnssd_private_t *) dnssd_public->dnssd_private;
+    DNSServiceRef ref = dnssd_service_ref(dnssd, service);
+
+    if (!ref || !dnssd->DNSServiceRefSockFD || !dnssd->DNSServiceProcessResult) {
+        return -1;
+    }
+    return dnssd->DNSServiceRefSockFD(ref);
+}
+
+int
+dnssd_process_service(dnssd_t *dnssd_public, int service)
+{
+    assert(dnssd_public);
+    assert(dnssd_public->dnssd_private);
+    dnssd_private_t *dnssd = (dnssd_private_t *) dnssd_public->dnssd_private;
+    DNSServiceRef ref = dnssd_service_ref(dnssd, service);
+
+    if (!ref || !dnssd->DNSServiceProcessResult) {
+        return -1;
+    }
+    return (int) dnssd->DNSServiceProcessResult(ref);
 }
 
 void dnssd_error_text(int *dnssd_error, const char *appname) {

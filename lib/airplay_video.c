@@ -25,6 +25,7 @@
 
 #include "raop.h"
 #include "airplay_video.h"
+#include "logger.h"
 
 typedef enum playlist_type_e {
     NONE,
@@ -65,13 +66,223 @@ struct airplay_video_s {
 };
 
 typedef struct slice_s{
-    const char *first;
-    const char *last;
+    const char *first;            /* start of line */
+    const char *last;             /* end of line: its '\n', or the terminating '\0' if the last line is unterminated */
     bool delete;
-    unsigned char is_default;
-    unsigned char is_autoselect;
-    char type;
+    unsigned char is_default;     //0 = absent, 1 = "NO", 2 = "YES", 3 = other value
+    unsigned char is_autoselect;  //0 = absent, 1 = "NO", 2 = "YES", 3 = other value
+    char type;                    /* 'a', 's', 'v', 'c' for a valid #EXT-X-MEDIA line, else '\0' */
+    const char *lang;             /* LANGUAGE value without quotes (not NUL-terminated), or NULL */
+    size_t lang_len;
 } slice_t;
+
+/* master playlist data comes from the client and must be treated as untrusted:
+   all parsing below stays within the current line, and never exits or asserts on bad input */
+
+#define EXT_X_MEDIA "#EXT-X-MEDIA:"
+#define MAX_HLS_LANG_LEN 35
+
+typedef struct hls_attr_s {
+    const char *start;            /* first char of attribute */
+    const char *stop;             /* one past last char of attribute (its value) */
+    const char *name;
+    size_t name_len;
+    const char *value;            /* raw value, including quotes if quoted */
+    size_t value_len;
+} hls_attr_t;
+
+/* parse the next attribute of an HLS attribute list in [*p, end).
+   returns 1 (attribute parsed, *p advanced), 0 (end of list) or -1 (malformed list) */
+static int next_hls_attr(const char **p, const char *end, hls_attr_t *attr) {
+    const char *s = *p;
+    if (s >= end) {
+        return 0;
+    }
+    const char *eq = s;
+    while (eq < end && *eq != '=' && *eq != ',') {
+        eq++;
+    }
+    if (eq == end || *eq != '=' || eq == s) {
+        return -1;
+    }
+    const char *v = eq + 1;
+    const char *q = v;
+    if (q < end && *q == '"') {
+        q = memchr(q + 1, '"', end - (q + 1));
+        if (!q) {
+            return -1;    /* unterminated quoted string */
+        }
+        q++;
+    } else {
+        while (q < end && *q != ',') {
+            q++;
+        }
+    }
+    if (q < end && *q != ',') {
+        return -1;        /* junk after quoted string */
+    }
+    attr->start = s;
+    attr->stop = q;
+    attr->name = s;
+    attr->name_len = eq - s;
+    attr->value = v;
+    attr->value_len = q - v;
+    *p = (q < end) ? q + 1 : q;
+    return 1;
+}
+
+static bool hls_attr_is(const hls_attr_t *attr, const char *name) {
+    size_t len = strlen(name);
+    return attr->name_len == len && !memcmp(attr->name, name, len);
+}
+
+static bool hls_value_is(const hls_attr_t *attr, const char *value) {
+    size_t len = strlen(value);
+    return attr->value_len == len && !memcmp(attr->value, value, len);
+}
+
+/* end of the attribute list of a line (excludes '\r' of a CRLF line ending) */
+static const char *line_end(const slice_t *slice) {
+    const char *end = slice->last;
+    if (end > slice->first && end[-1] == '\r') {
+        end--;
+    }
+    return end;
+}
+
+static bool is_media_line(const slice_t *slice) {
+    size_t len = strlen(EXT_X_MEDIA);
+    return (size_t) (slice->last - slice->first) >= len && !memcmp(slice->first, EXT_X_MEDIA, len);
+}
+
+/* parse a #EXT-X-MEDIA line; leaves type = '\0' (line is passed through unchanged) if
+   the line is malformed or TYPE is missing or unknown */
+static void parse_media_line(slice_t *slice) {
+    const char *p = slice->first + strlen(EXT_X_MEDIA);
+    const char *end = line_end(slice);
+    hls_attr_t attr;
+    char type = '\0';
+    int ret;
+    while ((ret = next_hls_attr(&p, end, &attr)) == 1) {
+        if (hls_attr_is(&attr, "TYPE")) {
+            if (hls_value_is(&attr, "AUDIO")) {
+                type = 'a';
+            } else if (hls_value_is(&attr, "SUBTITLES")) {
+                type = 's';
+            } else if (hls_value_is(&attr, "VIDEO")) {
+                type = 'v';
+            } else if (hls_value_is(&attr, "CLOSED-CAPTIONS")) {
+                type = 'c';
+            }
+        } else if (hls_attr_is(&attr, "DEFAULT") || hls_attr_is(&attr, "AUTOSELECT")) {
+            unsigned char val = hls_value_is(&attr, "NO") ? 1 : hls_value_is(&attr, "YES") ? 2 : 3;
+            if (hls_attr_is(&attr, "DEFAULT")) {
+                slice->is_default = val;
+            } else {
+                slice->is_autoselect = val;
+            }
+        } else if (hls_attr_is(&attr, "LANGUAGE")) {
+            /* accept only quoted language tags made of [A-Za-z0-9_-] */
+            const char *lang = attr.value + 1;
+            size_t len = attr.value_len - 2;
+            bool valid = attr.value_len >= 3 && attr.value[0] == '"' && len <= MAX_HLS_LANG_LEN;
+            for (size_t i = 0; valid && i < len; i++) {
+                char c = lang[i];
+                valid = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_';
+            }
+            slice->lang = valid ? lang : NULL;
+            slice->lang_len = valid ? len : 0;
+        }
+    }
+    if (ret < 0) {
+        slice->is_default = 0;
+        slice->is_autoselect = 0;
+        slice->lang = NULL;
+        slice->lang_len = 0;
+        type = '\0';
+    }
+    slice->type = type;
+}
+
+typedef struct emitter_s {
+    char *buf;      /* NULL: only count */
+    size_t pos;
+} emitter_t;
+
+static void emit(emitter_t *e, const char *data, size_t len) {
+    if (e->buf) {
+        memcpy(e->buf + e->pos, data, len);
+    }
+    e->pos += len;
+}
+
+static void emit_str(emitter_t *e, const char *str) {
+    emit(e, str, strlen(str));
+}
+
+/* write the filtered master playlist to buf (if buf is NULL, just measure it).
+   returns its length (excluding the terminating '\0' that is also written).
+   the same code measures and writes, so the measured length always matches. */
+static size_t write_master_playlist(char *buf, const slice_t *slice, int n_slice, bool subtitles) {
+    emitter_t e = { buf, 0 };
+    for (int i = 0; i < n_slice; i++) {
+        if (slice[i].delete) {
+            continue;
+        }
+        if (slice[i].type == 'a' || slice[i].type == 's') {
+            /* rewrite line, dropping all DEFAULT and AUTOSELECT attributes, then append the new ones */
+            const char *p = slice[i].first + strlen(EXT_X_MEDIA);
+            const char *end = line_end(&slice[i]);
+            hls_attr_t attr;
+            bool any = false;
+            emit_str(&e, EXT_X_MEDIA);
+            while (next_hls_attr(&p, end, &attr) == 1) {
+                if (hls_attr_is(&attr, "DEFAULT") || hls_attr_is(&attr, "AUTOSELECT")) {
+                    continue;
+                }
+                if (any) {
+                    emit_str(&e, ",");
+                }
+                emit(&e, attr.start, attr.stop - attr.start);
+                any = true;
+            }
+            if (any) {
+                emit_str(&e, ",");
+            }
+            if (slice[i].type == 'a' || subtitles) {
+                emit_str(&e, "DEFAULT=YES,AUTOSELECT=YES\n");
+            } else {
+                emit_str(&e, "DEFAULT=NO,AUTOSELECT=NO\n");
+            }
+        } else {
+            emit(&e, slice[i].first, slice[i].last - slice[i].first);
+            if (*slice[i].last == '\n') {
+                emit_str(&e, "\n");
+            }
+        }
+    }
+    if (buf) {
+        buf[e.pos] = '\0';
+    }
+    return e.pos;
+}
+
+/* is the language tag lang (length len) already in the comma-terminated list? */
+static bool list_contains(const char *list, const char *lang, size_t len) {
+    const char *p = list;
+    while (*p) {
+        const char *comma = strchr(p, ',');
+        size_t item_len = comma ? (size_t) (comma - p) : strlen(p);
+        if (item_len == len && !memcmp(p, lang, len)) {
+            return true;
+        }
+        if (!comma) {
+            break;
+        }
+        p = comma + 1;
+    }
+    return false;
+}
 
 //  initialize airplay_video service.
 airplay_video_t *airplay_video_init(raop_t *raop, unsigned short http_port, const char *lang, const char *lang_subtitles, const char *lang_system) {
@@ -264,21 +475,14 @@ void store_master_playlist(airplay_video_t *airplay_video, char *master_playlist
     airplay_video->master_playlist = master_playlist;
 }
 
-static char * list_languages(const char *master_playlist, int n_slice, slice_t *slice, char type, int *nlang, char **default_lang, bool autoselect)  {
-    char * list = NULL;
+static char * list_languages(int n_slice, const slice_t *slice, char type, int *nlang, char **default_lang, bool autoselect)  {
+    /* returns "aa,bb,cc," (distinct LANGUAGE values of renditions of this type), or NULL */
     *default_lang = NULL;
-    const char *lang = NULL;
+    *nlang = 0;
     size_t len = 0;
-    int count = 0;
     for (int i = 0; i < n_slice ; i++) {
-        if (slice[i].type != type) {
-            continue;
-        }
-        lang = strstr(slice[i].first, "LANGUAGE=\"");
-        if (lang && lang < slice[i].last) {
-            lang = strchr(lang, '"');
-            lang++;
-            len += strchr(lang, '"') - lang + 1;
+        if (slice[i].type == type && slice[i].lang) {
+            len += slice[i].lang_len + 1;
         }
     }
 
@@ -286,42 +490,35 @@ static char * list_languages(const char *master_playlist, int n_slice, slice_t *
         return NULL;
     }
 
-    list = (char *) calloc(len + 1, sizeof(char));
+    char *list = (char *) calloc(len + 1, sizeof(char));
+    if (!list) {
+        return NULL;
+    }
     char *pos = list;
+    int count = 0;
     for (int i = 0; i < n_slice ; i++) {
-        if (slice[i].type != type) {
+        if (slice[i].type != type || !slice[i].lang) {
             continue;
         }
-        lang = strstr(slice[i].first, "LANGUAGE=\"");
-        char * autoselect_no = NULL;
-        if (autoselect) {
+        if (autoselect && slice[i].is_autoselect == 1) {
             /* eliminate AUTOSELECT=NO entries when autoselect = true */
-            autoselect_no = strstr(slice[i].first, "AUTOSELECT=NO");
-        }
-        autoselect_no = autoselect_no < slice[i].last ? autoselect_no : NULL;
-        if (autoselect_no) {
             continue;
         }
-        char *default_choice = strstr(slice[i].first, "DEFAULT=YES");
-        default_choice = default_choice < slice[i].last ? default_choice : NULL;
-        if (lang && lang < slice[i].last) {
-            lang = strchr(lang, '"');
-            lang++;
-            len = strchr(lang, '"') - lang;
-            memcpy(pos, lang, len);
-            if (pos == strstr(list, pos)) {
-                if (default_choice) {
-                    *default_lang = calloc(len + 1, sizeof(char));  /* must be freed*/
-                    memcpy(*default_lang, lang, len);
-                }
-                pos += len;
-                *pos = ',';
-                count++;
-                pos++;
-            } else {
-                memset(pos, 0, len);
+        if (list_contains(list, slice[i].lang, slice[i].lang_len)) {
+            continue;
+        }
+        if (slice[i].is_default == 2) {
+            char *lang = (char *) calloc(slice[i].lang_len + 1, sizeof(char));  /* must be freed*/
+            if (lang) {
+                memcpy(lang, slice[i].lang, slice[i].lang_len);
+                free(*default_lang);
+                *default_lang = lang;
             }
         }
+        memcpy(pos, slice[i].lang, slice[i].lang_len);
+        pos += slice[i].lang_len;
+        *pos++ = ',';
+        count++;
     }
     *nlang = count;
     return list;   /* must be free'd */
@@ -460,64 +657,36 @@ static const char* match_language(const char* preferred[], size_t pref_count,
 }
 
 /*identify unwanted language renditions (AUDIO, SUBTITLES) in master_playlist */
+
 static slice_t *master_playlist_slicer(const char *master_playlist, airplay_video_t *airplay_video, int *slices, bool *subtitles) {
+    /* returns NULL only on allocation failure */
     int count = 0;
     *subtitles = false;
-    const char *ptr = master_playlist;
-    while (ptr) {
-        ptr = strchr(ptr + 1, '\n');
-        if (ptr) {
-            count++;
+    *slices = 0;
+    /* count lines, including a last line without a terminating '\n' */
+    for (const char *ptr = master_playlist; *ptr; ) {
+        const char *nl = strchr(ptr, '\n');
+        count++;
+        if (!nl) {
+            break;
         }
+        ptr = nl + 1;
+    }
+
+    slice_t *slice = (slice_t *) calloc(count + 1, sizeof(slice_t));
+    if (!slice) {
+        return NULL;
     }
     *slices = count;
-    /* count is number of lines ending with '\n' in playlist */ 
-
-    slice_t *slice = (slice_t *) calloc(count, sizeof(slice_t));
-    ptr = master_playlist;
-    int index = 0;
-    while (index < count) {
-        slice[index].delete = false;
+    const char *ptr = master_playlist;
+    for (int index = 0; index < count; index++) {
         slice[index].first = ptr;
-        slice[index].last = (char *) strchr(slice[index].first,'\n');
-        slice[index].is_default = 0;
-        slice[index].is_autoselect = 0;
-        ptr  = slice[index].last + 1;
-        const char *type = strstr(slice[index].first,"TYPE=");
-        if (type) {
-            type = type < slice[index].last ? type : NULL;
+        const char *nl = strchr(ptr, '\n');
+        slice[index].last = nl ? nl : ptr + strlen(ptr);
+        ptr = nl ? nl + 1 : slice[index].last;
+        if (is_media_line(&slice[index])) {
+            parse_media_line(&slice[index]);
         }
-        if (type) {
-            type += strlen("TYPE=");
-            if (!strncmp(type, "AUDIO", strlen("AUDIO"))) {
-                slice[index].type = 'a';
-            } else if (!strncmp(type, "SUBTITLES", strlen("SUBTITLES"))) {
-                slice[index].type = 's';
-            } else if (!strncmp(type, "VIDEO", strlen("VIDEO"))) {
-                slice[index].type = 'v';
-            } else if (!strncmp(type, "CLOSED-CAPTIONS", strlen("CLOSED-CAPTIONS"))) {
-                slice[index].type = 'c';
-            } else {
-                printf("invalid EXT-X-MEDIA tag  TYPE=%s",type);
-                exit(1);
-            }
-            const char *text = strstr(slice[index].first, "DEFAULT=");
-            text = text < slice[index].last ? text : NULL;
-            if (text) {
-                text = strchr(text, '=') + 1;
-                slice[index].is_default = !strncmp(text, "NO", 2) ? 1 : 2;
-            }
-
-            text = strstr(slice[index].first, "AUTOSELECT=");
-            text = text < slice[index].last ? text : NULL;
-            if (text) {
-                text = strchr(text, '=') + 1;
-                slice[index].is_autoselect = !strncmp(text, "NO", 2) ? 1 : 2;
-            }
-        } else {
-            slice[index].type = '\0';	  
-        }
-        index++;
     }
 
     char *lang_requested = NULL;
@@ -565,14 +734,14 @@ static slice_t *master_playlist_slicer(const char *master_playlist, airplay_vide
     bool subtitle_lang_selected = false;
     bool listed_audio_languages = true;
     bool listed_subtitle_languages = true;
+    char *available = NULL;
+    char *default_lang = NULL;
     for (int iter = 0; iter < 4; iter++) {
         const char **lang_list  = NULL;
-        char *available = NULL;
         const char **available_list = NULL;
         int n_lang = 0;
         int n_items = 0;
         int n_list = 0;
-        char *default_lang = NULL;
         bool autoselect = false;
         char type = '\0';
         const char *selected = NULL;
@@ -620,8 +789,14 @@ static slice_t *master_playlist_slicer(const char *master_playlist, airplay_vide
             type = 's';
             autoselect = true;
         }
-
-        available = list_languages(master_playlist, count, slice, type, &n_items, &default_lang, autoselect);
+        if (available) {
+            free(available);
+        }
+        if (default_lang) {
+            free(default_lang);
+        }
+        // available and default_lang are allocated by list_languages, and must be freed
+        available = list_languages(count, slice, type, &n_items, &default_lang, autoselect);
         switch (iter) {
         case 0:
             if (n_items) {
@@ -654,7 +829,11 @@ static slice_t *master_playlist_slicer(const char *master_playlist, airplay_vide
             }
         }
         available_list = unpack_list(available,',',&n_list);
-        assert(n_list == n_items);
+        if (!available_list || n_list != n_items) {
+            /* cannot happen: list_languages only accepts tags without ',' */
+            free(available_list);
+            continue;
+        }
         if (autoselect) {
             selected = match_language(lang_list, n_lang, available_list, n_list, NULL);
             if (!selected && type == 'a') {
@@ -678,25 +857,23 @@ static slice_t *master_playlist_slicer(const char *master_playlist, airplay_vide
                 subtitle_lang_selected = true;
             }
             for (int i = 0; i < count ; i++) {
-                if (slice[i].type == type) {
-                    const char *language =  strstr(slice[i].first, "LANGUAGE=\"");
-                    if (language) {
-                        language = strchr(language, '"') + 1;
-                        language = language < slice[i].last ? language : NULL;
-                    }
-                    if (language) {
-                        size_t len = strchr(language, '"') - language;
-                        if (strncmp(language, selected, len)) {
-                            slice[i].delete = true;
-                        }
+                if (slice[i].type == type && slice[i].lang) {
+                    if (slice[i].lang_len != strlen(selected) ||
+                        strncmp(slice[i].lang, selected, slice[i].lang_len)) {
+                        slice[i].delete = true;
                     }
                 }
             }
         }
         free(available_list);
+    }
+    if (available) {
         free(available);
     }
-    
+    if (default_lang) {
+        free(default_lang);
+    }
+
     if (n_lang_requested) {
         free(lang_requested_list);
         free(lang_requested);
@@ -733,130 +910,40 @@ char * select_master_playlist_language(airplay_video_t *airplay_video, char *mas
     if subtitles should be diplayed, set DEFAULT=YES, AUTOSELECT= YES.
     if they should not be displayed, set DEFAULT=NO, AUTOSELECT= NO.
     */
-    int n_slice;  
-    char *new_master_playlist = master_playlist;
-    bool subtitles;
+    /* takes ownership of master_playlist: returns it, or a new string (master_playlist is then freed),
+       or NULL on failure (master_playlist is then freed) */
+    int n_slice = 0;
+    bool subtitles = false;
     slice_t *slice = master_playlist_slicer(master_playlist, airplay_video, &n_slice, &subtitles);
+    if (!slice) {
+        free(master_playlist);
+        return NULL;
+    }
 
-    size_t removed = 0;
-    size_t added = 0;
     bool changed = false;
-
-    char str_default_yes[] = "DEFAULT=YES";
-    size_t len_default_yes = strlen(str_default_yes);
-    char str_default_no[] = "DEFAULT=NO";
-    size_t len_default_no = strlen(str_default_no);
-    char str_autoselect_yes[] = "AUTOSELECT=YES";
-    size_t len_autoselect_yes = strlen(str_autoselect_yes);
-    char str_autoselect_no[] = "AUTOSELECT=NO";
-    size_t len_autoselect_no = strlen(str_autoselect_no);
-
-    for (int i = 0; i < n_slice; i++) {
+    for (int i = 0; i < n_slice && !changed; i++) {
         if (slice[i].delete) {
-            removed += slice[i].last + 1 - slice[i].first;
             changed = true;
-            continue;
-        }
-        if (slice[i].type == 'a' || (slice[i].type == 's' && subtitles)) {
-            if (slice[i].is_default == 0) {
-                added += len_default_yes + 1;
-                changed = true;
-            } else if (slice[i].is_default == 1) {
-                added++;
-                changed = true;
-            }
-            if (slice[i].is_autoselect == 0) {
-                added += len_autoselect_yes + 1;
-                changed = true;
-            } else if (slice[i].is_autoselect == 1) {
-                added++;
-                changed = true;
-            }
-        } else if (slice[i].type == 's' && !subtitles) {
-            if (slice[i].is_default == 0) {
-                added += len_default_no + 1;
-                changed = true;
-            } else if (slice[i].is_default == 2) {
-                removed++;
-                changed = true;
-            }
-            if (slice[i].is_autoselect == 0) {
-                added += len_autoselect_no + 1;
-                changed = true;
-            } else if (slice[i].is_autoselect == 2) {
-                removed++;
-                changed = true;
-            }
+        } else if (slice[i].type == 'a' || (slice[i].type == 's' && subtitles)) {
+            changed = (slice[i].is_default != 2 || slice[i].is_autoselect != 2);
+        } else if (slice[i].type == 's') {
+            changed = (slice[i].is_default != 1 || slice[i].is_autoselect != 1);
         }
     }
 
     if (changed) {
-        size_t newlen = strlen(master_playlist) + added  - removed;
-        new_master_playlist = (char *) calloc(newlen + 1, sizeof(char));
-        char *new = new_master_playlist;
-        for (int i = 0; i < n_slice; i++) {
-            if (slice[i].delete) {
-                continue;
-            }
-            if (slice[i].type == 'a' || slice[i].type == 's') {
-                const char *ptr = slice[i].first;
-                while (ptr < slice[i].last) {
-                    if (!strncmp(ptr, str_default_yes, len_default_yes)) {
-                        ptr += len_default_yes;
-                        if (*ptr == ',') {
-                            ptr++;
-                        }
-                        continue;
-                    } else if (!strncmp(ptr, str_default_no, len_default_no)) {
-                        ptr += len_default_no;
-                        if (*ptr == ',') {
-                            ptr++;
-                        }
-                        continue;
-                    } else if (!strncmp(ptr, str_autoselect_yes, len_autoselect_yes)) {
-                        ptr += len_autoselect_yes;
-                        if (*ptr == ',') {
-                            ptr++;
-                        }
-                        continue;
-                    } else if (!strncmp(ptr, str_autoselect_no, len_autoselect_no)) {
-                        ptr += len_autoselect_no;
-                        if (*ptr == ',') {
-                            ptr++;
-                        }
-                        continue;
-                    }
-                    *(new++) = *ptr;
-                    ptr++;
-                }
-                if (slice[i].type == 'a' || (slice[i].type == 's' && subtitles)) {
-                    *(new++) = ',';
-                    memcpy(new, str_default_yes, len_default_yes);
-                    new += len_default_yes;
-                    *(new++) = ',';
-                    memcpy(new, str_autoselect_yes, len_autoselect_yes);
-                    new += len_autoselect_yes;
-                    *(new++)='\n';
-                } else if (slice[i].type == 's' && !subtitles) {
-                    *(new++) = ',';
-                    memcpy(new, str_default_no, len_default_no);
-                    new += len_default_no;
-                    *(new++) = ',';
-                    memcpy(new, str_autoselect_no, len_autoselect_no);
-                    new += len_autoselect_no;
-                    *(new++)='\n';
-                }
-            } else {
-                size_t len = slice[i].last + 1 - slice[i].first;
-                memcpy(new, slice[i].first, len);
-                new += len;
-            }
+        size_t newlen = write_master_playlist(NULL, slice, n_slice, subtitles);
+        char *new_master_playlist = (char *) calloc(newlen + 1, sizeof(char));
+        if (!new_master_playlist ||
+            write_master_playlist(new_master_playlist, slice, n_slice, subtitles) != newlen) {
+            free(new_master_playlist);
+            new_master_playlist = NULL;
         }
-        assert(new == new_master_playlist + newlen);
-        free (master_playlist);
+        free(master_playlist);
+        master_playlist = new_master_playlist;
     }
     free(slice);
-    return new_master_playlist;
+    return master_playlist;
 }
 
 char *get_master_playlist(airplay_video_t *airplay_video) {
@@ -907,6 +994,220 @@ void create_media_data_store(airplay_video_t * airplay_video, char ** uri_list, 
     airplay_video->num_uri = num_uri;
 }
 
+// Parses H.264 hex level to deduce FPS if FRAME-RATE tag is missing
+float deduce_h264_fps(const char *codec_str) {
+    if (strncmp(codec_str, "avc1", 4) == 0 && strlen(codec_str) >= 11) {
+        const char *level_hex = codec_str + 9; 
+        long level = strtol(level_hex, NULL, 16);
+        if (level >= 0x2A) {
+            return 60.0f;
+        }
+    }
+    return 30.0f;
+}
+
+// Helper to extract a value from an attribute key (e.g., "RESOLUTION=")
+bool get_attr_value(const char *line, const char *key, char *dest, size_t dest_len) {
+    const char *p = line;
+    
+    while ((p = strstr(p, key)) != NULL) {
+        // Ensure the character BEFORE the found key is either a ',' or a ':'
+        // This prevents false matches on longer sub-strings (e.g., matching "FRAME-RATE" inside "X-YT-FRAME-RATE")
+        if (p > line) {
+            char prev = *(p - 1);
+            if (prev != ',' && prev != ':') {
+                p += 1;
+                continue;
+            }
+        }
+        
+        p += strlen(key);
+        
+        size_t i = 0;
+        bool quoted = (*p == '"');
+        if (quoted) p++;
+        
+        while (*p && *p != '\n' && *p != '\r') {
+            if (quoted && *p == '"') break;
+            if (!quoted && *p == ',') break;
+            if (i < dest_len - 1) {
+                dest[i++] = *p;
+            }
+            p++;
+        }
+        dest[i] = '\0';
+        return i > 0;
+    }
+    
+    return false; // Key not found or invalid boundary
+}
+
+static bool find_custom_max_heights(const char *codec_string, int *hmax30, int *hmax60, const char *custom_profile_string) {
+    long val30 = 0, val60 = 0;
+    const char *endptr = NULL;
+    const char *ptr = strstr(custom_profile_string, codec_string);
+    if (!ptr) {
+        return false;
+    }
+
+    ptr += strlen(codec_string);
+    if (*ptr != ':') {
+        return false;
+    }
+
+    val30 = strtol(++ptr, (char **)&endptr, 10);
+    if (val30 < 0) {
+        return false;
+    }
+    val60 = val30;   // will replace if val60 is also given
+    if (!endptr) {
+        return false;
+    } else if (*endptr == ',') {
+        ptr = endptr; 
+        val60 = strtol(++ptr, (char **)&endptr, 10);    
+        if (!endptr || val60 > val30 || val60 < 0) {
+            return false;
+        }
+    }
+
+    *hmax30 = (int) val30;
+    *hmax60 = (int) val60;
+    return true;      
+}
+
+static bool keep_stream(const char *info_line, const char *custom_profile_string, logger_t * logger) {
+    assert(custom_profile_string);
+    assert(info_line);
+  
+    char res_str[32] = {0};
+    char codec_str[64] = {0};
+    char fps_str[16] = {0};
+    
+    int height = 0;
+    float fps_f = 0.0f;
+    int fps = 60;
+
+    bool keep = true;
+    
+    if (get_attr_value(info_line, "RESOLUTION=", res_str, sizeof(res_str))) {
+        char *x = strchr(res_str, 'x');
+        if (x) {
+            height = atoi(x + 1);
+        }
+    }
+    
+    get_attr_value(info_line, "CODECS=", codec_str, sizeof(codec_str));
+    
+    if (get_attr_value(info_line, "FRAME-RATE=", fps_str, sizeof(fps_str))) {
+        fps_f = strtof(fps_str, NULL);
+    } else {
+        fps_f = deduce_h264_fps(codec_str);
+    }
+
+    const char *codec_string = NULL;
+    if (!strncmp(codec_str, "avc1", 4)) {
+        codec_string = get_codec_string(AVC);
+    } else if (!strncmp(codec_str, "hvc1", 4) || !strncmp(codec_str, "hev1", 4)) {
+        codec_string = get_codec_string(HEVC);
+    } else if (!strncmp(codec_str, "vp09", 4)) {
+        codec_string = get_codec_string(VP9);
+    } else if (!strncmp(codec_str, "av01", 4)) {
+        codec_string = get_codec_string(AV1);	
+    }
+
+    if (!codec_string) {
+        keep = false;
+    }
+    
+    //divide fps range into  fps = 30 or 60
+    if ((fps_f >  60.0f)) {
+        keep = false;
+    } else if (fps_f <= 30.0f) {
+        fps = 30;
+    }
+
+    if (keep) {
+        int hmax30 = 2160;
+        int hmax60 = 2160;
+        bool found_heights = find_custom_max_heights(codec_string, &hmax30, &hmax60, custom_profile_string);
+        if (found_heights && (hmax30 >= hmax60) && ((fps == 60 && height > hmax60) || height > hmax30)) {
+            keep = false;
+        }
+    }
+
+    logger_log(logger, LOGGER_DEBUG, "%s%s", keep ? "KEEP  :" : "REMOVE:", info_line);
+    return keep;
+}
+
+bool filter_master_playlist(char **master_playlist_ptr, const char * custom_profile_string, logger_t *logger) {
+    if (!custom_profile_string) {
+       return false;
+    }
+    char *orig = *master_playlist_ptr;
+    size_t orig_len = strlen(orig);
+    
+    assert (*(orig + orig_len - 1) == '\n');
+
+    char *filtered = (char *) malloc(orig_len + 1);
+    if (!filtered) {
+        fprintf(stderr, "filter_master_playlist: failed to allocate filtered playlist\n");
+        return false;
+    }
+    filtered[0] = '\0';
+    char *out_p = filtered;
+
+    char *current_line = orig;
+    char *next_line = NULL;
+    char *saved_info = NULL;
+    bool have_saved_info = false;
+    bool next = false;
+    while (current_line && *current_line != '\0') {
+        next_line = strchr(current_line , '\n');
+        if (next_line) {
+            *next_line = '\0';
+            next_line++;
+        }
+
+        size_t len = strlen(current_line);
+        if (len > 0 && current_line[len - 1] == '\r') {
+            current_line[len - 1] = '\0';
+        }
+ 
+        if (strncmp(current_line, "EXTM3U", strlen("EXTM3U")) == 0 ||
+              strncmp(current_line, "EXT-X-VERSION", strlen("EXT-X-VERSION")) == 0) {
+            out_p += sprintf(out_p, "%s\n", current_line);
+            current_line  = next_line;
+            continue;
+        }
+
+        if (strncmp(current_line, "#EXT-X-STREAM-INF:", strlen("#EXT-X-STREAM-INF")) == 0) {
+            saved_info = current_line; // Safely point directly inside the original buffer
+            have_saved_info = true;
+            current_line = next_line;
+            continue;
+        }
+	
+        if (have_saved_info) {
+            if (keep_stream(saved_info, custom_profile_string, logger)) {
+                out_p += sprintf(out_p, "%s\n%s\n", saved_info, current_line);
+                next = true;
+            }
+            have_saved_info = false;
+        } else {
+            if (strlen(current_line) > 0) {
+                out_p += sprintf(out_p, "%s\n", current_line);
+            }
+        }
+        if (next) {
+            logger_log(logger, LOGGER_DEBUG, "       %s\n",current_line);
+            next = false;
+        }
+        current_line = next_line;
+    }   
+    free (orig);
+    *master_playlist_ptr = filtered;
+    return true;
+}
 
 static int parse_media_playlist(media_item_t *media_item) {
     const char *ptr = media_item->playlist;

@@ -53,6 +53,7 @@ struct raop_rtp_s {
     uint32_t rtp_sync;
     uint64_t client_ntp_sync;
     bool initial_sync;
+    bool audio_running;
 
     // Transmission Stats, could be used if a playout buffer is needed
     // float interarrival_jitter; // As defined by RTP RFC 3550, Section 6.4.1
@@ -98,7 +99,6 @@ struct raop_rtp_s {
     /* Sockets for control and data */
     int csock, dsock;
     /* add-ons for accessing kernel recv timetamps */
-    kernel_timestamp_session_t *rtp_session_csock;
     kernel_timestamp_session_t *rtp_session_dsock;
 
     /* Local control, timing and data ports */
@@ -172,6 +172,7 @@ raop_rtp_init(logger_t *logger, raop_callbacks_t *callbacks, raop_ntp_t *ntp, co
         return NULL;
     }
     if (raop_rtp_parse_remote(raop_rtp, remote, remotelen) < 0) {
+        raop_buffer_destroy(raop_rtp->buffer);
         free(raop_rtp);
         return NULL;
     }
@@ -247,18 +248,12 @@ raop_rtp_init_sockets(raop_rtp_t *raop_rtp, int use_ipv6)
         goto sockets_cleanup;
     }
 
-    raop_rtp->rtp_session_csock = kernel_timestamp_session_create(csock);
-    if (raop_rtp->rtp_session_csock == NULL) {
-        logger_log(raop_rtp->logger, LOGGER_ERR, "raop_rtp: Failed to allocate high-precision session context (csock)");
-        goto sockets_cleanup;
-    }
-
-    raop_rtp->rtp_session_dsock = kernel_timestamp_session_create(dsock);
+    raop_rtp->rtp_session_dsock = kernel_timestamp_session_create(raop_rtp->ntp, dsock);
     if (raop_rtp->rtp_session_dsock == NULL) {
         logger_log(raop_rtp->logger, LOGGER_ERR, "raop_rtp: Failed to allocate high-precision session context (dsock)");
         goto sockets_cleanup;
     }
-    
+
     /* Set socket descriptors */
     raop_rtp->csock = csock;
     raop_rtp->dsock = dsock;
@@ -271,10 +266,7 @@ raop_rtp_init_sockets(raop_rtp_t *raop_rtp, int use_ipv6)
     return 0;
 
     sockets_cleanup:
-    if (raop_rtp->rtp_session_csock != NULL) {
-        kernel_timestamp_session_destroy(raop_rtp->rtp_session_csock);
-        raop_rtp->rtp_session_csock = NULL;
-    } else if (csock != -1) {
+    if (csock != -1) {
         // Fallback to protect if the handle crashed out before session instantiation
         CLOSESOCKET(csock);
     }
@@ -288,6 +280,16 @@ raop_rtp_init_sockets(raop_rtp_t *raop_rtp, int use_ipv6)
     }
 
     return -1;
+}
+
+static void
+raop_rtp_set_audio_running(raop_rtp_t *raop_rtp, bool running)
+{
+    if (raop_rtp->audio_running == running) return;
+    raop_rtp->audio_running = running;
+    if (raop_rtp->callbacks.audio_running) {
+        raop_rtp->callbacks.audio_running(raop_rtp->callbacks.cls, running);
+    }
 }
 
 static int
@@ -347,6 +349,7 @@ raop_rtp_process_events(raop_rtp_t *raop_rtp, void *cb_data)
 
     /* Handle flush if requested */
     if (flush != NO_FLUSH) {
+        raop_rtp_set_audio_running(raop_rtp, false);
         if (raop_rtp->callbacks.audio_flush) {
             raop_rtp->callbacks.audio_flush(raop_rtp->callbacks.cls);
         }
@@ -415,6 +418,8 @@ raop_rtp_thread_udp(void *arg)
     socklen_t saddrlen = 0;
     bool got_remote_control_saddr = false;
     uint64_t video_arrival_offset = 0;
+    uint64_t recv_time_kernel = 0;
+    uint64_t recv_time_clock = 0;
 
     /* initial audio stream has no data */    
     unsigned char no_data_marker[] = {0x00, 0x68, 0x34, 0x00 };
@@ -476,19 +481,23 @@ raop_rtp_thread_udp(void *arg)
         }
 
         if (FD_ISSET(raop_rtp->csock, &rfds)) {
-            uint64_t kernel_recv_time_microsecs = 0;
             if (got_remote_control_saddr== false) {
                 saddrlen = sizeof(saddr);
-                packetlen = kernel_timestamp_session_recv(raop_rtp->rtp_session_csock, (char *) packet, sizeof(packet),
-                                                          &kernel_recv_time_microsecs, (void *) &saddr, (int *) &saddrlen);
+                packetlen = recvfrom(raop_rtp->csock, (char *) packet, sizeof(packet), 0,
+                                      (struct sockaddr *) &saddr, &saddrlen);
                 if (packetlen > 0) {
                     memcpy(&raop_rtp->control_saddr, &saddr, saddrlen);
                     raop_rtp->control_saddr_len = saddrlen;
                     got_remote_control_saddr = true;
                 }
             } else {
-                packetlen = kernel_timestamp_session_recv(raop_rtp->rtp_session_csock, (char *) packet, sizeof(packet),
-                                                          &kernel_recv_time_microsecs, NULL, NULL);
+                packetlen = recvfrom(raop_rtp->csock, (char *) packet, sizeof(packet), 0, NULL, NULL);
+            }
+            if (packetlen == -1) {
+                int sock_err = SOCKET_GET_ERROR();
+                logger_log(raop_rtp->logger, LOGGER_ERR,
+                           "raop_rtp error in recvfrom  %d %s", sock_err, SOCKET_ERROR_STRING(sock_err));
+                continue;
             }
             int type_c = packet[1] & ~0x80;
             logger_log(raop_rtp->logger, LOGGER_DEBUG, "\nraop_rtp type_c 0x%02x, packetlen = %d", type_c, packetlen);
@@ -529,8 +538,9 @@ raop_rtp_thread_udp(void *arg)
                    rtp_sync_prev = raop_rtp->rtp_sync;
                 }
                 raop_rtp->rtp_sync = byteutils_get_int_be(packet, 4);
-                uint64_t sync_ntp_raw = byteutils_get_long_be(packet, 8);
-                raop_rtp->client_ntp_sync = raop_remote_timestamp_to_nano_seconds(raop_rtp->ntp, sync_ntp_raw);
+		/* don't include SECONDS_1900_TO_1970 in audio NTP timestamp adjustment */
+                uint64_t sync_ntp_raw = raop_ntp_adjust_remote_timestamp_offset(raop_rtp->ntp, byteutils_get_long_be(packet, 8), false);
+                raop_rtp->client_ntp_sync = raop_ntp_timestamp_to_nano_seconds(raop_rtp->ntp, sync_ntp_raw);
  
                 if (logger_debug) {
                     double offset_change = ((double) raop_rtp->client_ntp_sync) - raop_rtp->rtp_clock_rate * raop_rtp->rtp_sync;
@@ -598,9 +608,9 @@ raop_rtp_thread_udp(void *arg)
             //logger_log(raop_rtp->logger, LOGGER_DEBUG, "raop_rtp_thread_udp type_d 0x%02x, packetlen = %d", type_d, packetlen);
 
             saddrlen = sizeof(saddr);
-            uint64_t kernel_recv_time_microsecs = 0;
             packetlen = kernel_timestamp_session_recv(raop_rtp->rtp_session_dsock, (char *) packet, sizeof(packet),
-                                                      &kernel_recv_time_microsecs, NULL, NULL);
+                                                      NULL, NULL, &recv_time_kernel, &recv_time_clock);
+
             if (packetlen < 12)  {
                 if (logger_debug) {
                     char *str = utils_data_to_string(packet, packetlen, 16);
@@ -621,12 +631,15 @@ raop_rtp_thread_udp(void *arg)
                  raop_rtp->initial_sync = true;
             }	    
 
-            if (packetlen == 12 ||(packetlen == 16 && memcmp(packet + 12, no_data_marker, 4) == 0)) {
-                /* this is a "no data" packet */
-	        /* the first such packet could be used to provide the initial rtptime and seqnum formerly given in the RECORD request */
-                continue;
+
+            /* the first no-data  packet (len 12 or len 16 (12 + 4 byte marker) could be used to provide the initial rtptime and seqnum
+	       formerly given in the RECORD request */	    
+            if (packetlen == 12) {
+                /* this is an empty packet, without the 4-byte "no-data" marker (add the Marker, it appears to be an older protocal AirMyPC variant */
+                memcpy(packet + 12, no_data_marker, 4);
+                packetlen = 16;
             }
-	    
+
             if (raop_rtp->ct == 2 && packetlen == 44)  continue;   /* ignore the ALAC packets with format information only. */
 
             raop_buffer_enqueue(raop_rtp->buffer, packet, packetlen, 1);
@@ -642,6 +655,10 @@ raop_rtp_thread_udp(void *arg)
                 uint32_t rtp_timestamp = 0;
 
                 while ((payload = raop_buffer_dequeue(raop_rtp->buffer, &payload_size, &rtp_timestamp, &seqnum, no_resend))) {
+                    if (payload_size == 4 && memcmp(payload, no_data_marker, 4) == 0) {
+                        free (payload);
+                        continue;
+                    }
                     audio_decode_struct audio_data; 
                     audio_data.rtp_time = rtp_timestamp;
                     audio_data.seqnum = seqnum;
@@ -660,6 +677,7 @@ raop_rtp_thread_udp(void *arg)
                                    (double) audio_data.ntp_time_remote /SEC, rtp_timestamp, seqnum, type, payload_size);
                     }
 
+                    raop_rtp_set_audio_running(raop_rtp, true);
                     raop_rtp->callbacks.audio_process(raop_rtp->callbacks.cls, raop_rtp->ntp, &audio_data);
                     free(payload);
                 }
@@ -672,6 +690,8 @@ raop_rtp_thread_udp(void *arg)
         }
     }
 
+    raop_rtp_set_audio_running(raop_rtp, false);
+
     // Ensure running reflects the actual state
     MUTEX_LOCK(raop_rtp->run_mutex);
     raop_rtp->running = false;
@@ -680,6 +700,20 @@ raop_rtp_thread_udp(void *arg)
     logger_log(raop_rtp->logger, LOGGER_DEBUG, "raop_rtp exiting thread");
 
     return 0;
+}
+
+static void raop_rtp_close_sockets(raop_rtp_t *raop_rtp) {
+    if (raop_rtp->csock != -1) {
+        CLOSESOCKET(raop_rtp->csock);
+        raop_rtp->csock = -1;
+    }
+    if (raop_rtp->rtp_session_dsock) {
+        kernel_timestamp_session_destroy(raop_rtp->rtp_session_dsock);
+        raop_rtp->rtp_session_dsock = NULL;
+    } else if (raop_rtp->dsock != -1) {
+        CLOSESOCKET(raop_rtp->dsock);
+    }
+    raop_rtp->dsock = -1;
 }
 
 // Start rtp service, using two udp ports
@@ -693,7 +727,7 @@ raop_rtp_start_audio(raop_rtp_t *raop_rtp,  unsigned short *control_rport, unsig
     assert(raop_rtp);
 
     MUTEX_LOCK(raop_rtp->run_mutex);
-    if (raop_rtp->running || !raop_rtp->joined) {
+    if (raop_rtp->running || raop_rtp->joined != 1) {
         MUTEX_UNLOCK(raop_rtp->run_mutex);
         return;
     }
@@ -710,6 +744,7 @@ raop_rtp_start_audio(raop_rtp_t *raop_rtp,  unsigned short *control_rport, unsig
     }
     //use_ipv6 = 0;
     if (raop_rtp_init_sockets(raop_rtp, use_ipv6) < 0) {
+        *control_lport = *data_lport = 0;
         logger_log(raop_rtp->logger, LOGGER_ERR, "raop_rtp initializing sockets failed");
         MUTEX_UNLOCK(raop_rtp->run_mutex);
         return;
@@ -721,6 +756,13 @@ raop_rtp_start_audio(raop_rtp_t *raop_rtp,  unsigned short *control_rport, unsig
     raop_rtp->joined = 0;
 
     THREAD_CREATE(raop_rtp->thread, raop_rtp_thread_udp, raop_rtp);
+    if (!raop_rtp->thread) {
+        raop_rtp->running = 0;
+        raop_rtp->joined = 1;
+        *control_lport = *data_lport = 0;
+        raop_rtp_close_sockets(raop_rtp);
+        logger_log(raop_rtp->logger, LOGGER_ERR, "raop_rtp could not create thread");
+    }
     MUTEX_UNLOCK(raop_rtp->run_mutex);
 }
 
@@ -834,30 +876,18 @@ void
 raop_rtp_stop(raop_rtp_t *raop_rtp)
 {
     assert(raop_rtp);
-
-    /* Check that we are running and thread is not
-     * joined (should never be while still running) */
     MUTEX_LOCK(raop_rtp->run_mutex);
-    if (!raop_rtp->running || raop_rtp->joined) {
+    if (raop_rtp->joined || pthread_equal(pthread_self(), raop_rtp->thread)) {
         MUTEX_UNLOCK(raop_rtp->run_mutex);
         return;
     }
+    raop_rtp->joined = THREAD_JOINING;
     raop_rtp->running = 0;
     MUTEX_UNLOCK(raop_rtp->run_mutex);
 
     /* Join the thread */
     THREAD_JOIN(raop_rtp->thread);
-
-    if (raop_rtp->csock != -1) {
-        CLOSESOCKET(raop_rtp->csock);
-        raop_rtp->csock = -1;
-    }
-    if (raop_rtp->dsock != -1) {
-        CLOSESOCKET(raop_rtp->dsock);
-        raop_rtp->dsock = -1;
-    }
-
-    /* Flush buffer into initial state */
+    raop_rtp_close_sockets(raop_rtp);
     raop_buffer_flush(raop_rtp->buffer, -1);
 
     /* Mark thread as joined */

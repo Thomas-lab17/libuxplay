@@ -356,7 +356,7 @@ http_handler_playback_info(raop_conn_t *conn, http_request_t *request, http_resp
           https://datatracker.ietf.org/doc/id/draft-lentczner-rhttp-00.txt .  
 
    After the Upgrade the channel becomes a reverse http "AirPlay (reversed)" channel for
-   http requests from Server to Client.
+   http requests from Server to Client, with connection type CONNECTION_TYPE_EVENT
   */
 
 static void
@@ -377,8 +377,8 @@ http_handler_reverse(raop_conn_t *conn, http_request_t *request, http_response_t
     logger_log(raop->logger, LOGGER_INFO, "client requested reverse connection: %s; purpose: %s  \"%s\"",
                connection, upgrade, purpose);
 
-    httpd_set_connection_type(raop->httpd, (void *) conn, CONNECTION_TYPE_PTTH);
-    int type_PTTH = httpd_count_connection_type(raop->httpd, CONNECTION_TYPE_PTTH);
+    httpd_set_connection_type(raop->httpd, (void *) conn, CONNECTION_TYPE_EVENT);
+    int type_PTTH = httpd_count_connection_type(raop->httpd, CONNECTION_TYPE_EVENT);
 
     if (type_PTTH == 1) {
         logger_log(raop->logger, LOGGER_DEBUG, "will use socket %d for %s connections", socket_fd, purpose);
@@ -386,7 +386,7 @@ http_handler_reverse(raop_conn_t *conn, http_request_t *request, http_response_t
         http_response_add_header(response, "Connection", "Upgrade");
         http_response_add_header(response, "Upgrade", "PTTH/1.0");
     } else {
-        logger_log(raop->logger, LOGGER_ERR, "multiple TPPH connections (%d) are forbidden", type_PTTH );
+        logger_log(raop->logger, LOGGER_ERR, "multiple EVENT (PTTH) connections (%d) are forbidden", type_PTTH );
     }    
 }
 
@@ -572,13 +572,18 @@ http_handler_action(raop_conn_t *conn, http_request_t *request, http_response_t 
         if (!fcup_response_data) {
             goto post_action_error;
         } else {
-            playlist = (char *) malloc(fcup_response_datalen + 1);
+            playlist = (char *) malloc(fcup_response_datalen + 2);
             if (!playlist) {
                 printf("Memory allocation failed (playlist)\n");
                 exit(1);
             }
             playlist[fcup_response_datalen] = '\0';
             memcpy(playlist, fcup_response_data, fcup_response_datalen);
+            // ensure playlist ends in '\n' (required by RFC 8216, and needed in filtering)
+            if (playlist[fcup_response_datalen - 1] != '\n') {
+                playlist[fcup_response_datalen] = '\n';
+                playlist[fcup_response_datalen + 1] = '\0';                
+            }
 #ifndef PLIST_210
             plist_mem_free(fcup_response_data);
 #endif
@@ -598,11 +603,28 @@ http_handler_action(raop_conn_t *conn, http_request_t *request, http_response_t 
         char *ptr = strstr(fcup_response_url, "/master.m3u8");
         if (ptr) {
             /* this is a master playlist */
+
+            /* filter to remove unplayable streams described in custom profile: needed on low-power devices (Raspberry PI models) */
+            const char *custom_profile = NULL;    
+            if (raop->callbacks.get_custom_profile) {
+                raop->callbacks.get_custom_profile(raop->callbacks.cls, &custom_profile);
+            }
+            if (custom_profile) {
+                // filter master playlist to remove streams not playable on low power devices like Raspberry Pi
+                if (!filter_master_playlist(&playlist, custom_profile,  raop->logger)) {
+                    logger_log(raop->logger, LOGGER_ERR, "failed to filter master playlist");
+                }
+            }
+
             const char *uri_prefix = get_uri_prefix(airplay_video);
             char ** uri_list = NULL;
             int num_uri = 0;
             char *uri_local_prefix = get_uri_local_prefix(airplay_video);
             playlist = select_master_playlist_language(airplay_video, playlist);
+            if (!playlist) {
+                logger_log(raop->logger, LOGGER_ERR, "failed to select_master_playlist_language");
+                goto post_action_error;
+            }
             playlist_len = strlen(playlist);
             create_media_uri_table(uri_prefix, playlist, playlist_len, &uri_list, &num_uri);	
             char *new_master = adjust_master_playlist (playlist, playlist_len,  uri_prefix, uri_local_prefix);
